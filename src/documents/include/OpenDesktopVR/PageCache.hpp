@@ -8,8 +8,10 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace OpenDesktopVR::Documents {
@@ -37,6 +39,9 @@ class PageCache {
   // dropped, at any width, even if it alone is over the budget.
   void Put(uint32_t page, uint32_t width, std::shared_ptr<const PageImage> image, uint32_t keep);
   void Clear() noexcept;
+  // After a reload (DOC-4): each page under its new number, or dropped
+  // (nothing: its file changed or went)
+  void Renumber(const std::function<std::optional<uint32_t>(uint32_t)>& to);
 
   std::size_t Bytes() const noexcept {
     return mBytes;

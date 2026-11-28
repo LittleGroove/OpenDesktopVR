@@ -345,6 +345,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
               .mName = definition.mName,
               .mPanelID = definition.mID,
               .mView = Host::PageViewFor(definition),
+              .mStartKey = {definition.mPageFile, definition.mFilePage},
               .mBoard = documentStatus,
             },
             std::move(markDirty));
@@ -481,19 +482,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Host::AutomationService automation {instance, panels, renderer, keyboard, quickMenu};
     Host::SettingsWindow settings {instance, renderer, panels, keybinds, appHelper, logRing};
     settings.SetCommandRunner([&automation](std::span<const std::wstring> words) { return automation.Try(words); });
-    // A document's page count arrived: the settings window and the quick
-    // menu show it. Cleared before either goes (it waits for a call in
-    // progress), as the documents' threads outlive them.
-    documentStatus->SetOnChange([&settings, &quickMenu] {
-      settings.PostInvalidate();
-      quickMenu.PostRebuild();
-    });
-    struct ForgetDocumentStatus {
-      Documents::StatusBoard& mBoard;
-      ~ForgetDocumentStatus() {
-        mBoard.SetOnChange({});
-      }
-    } forgetDocumentStatus {*documentStatus};
     automation.SetSettingsOpener([&settings] { settings.Show(); });
     if (panels.IsFirstRun() && !options.mTestInstance) {
       // A fresh install: the way in, open, with a welcome (M6f). Test
@@ -515,6 +503,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     updates.SetOnChange([&settings] { settings.Invalidate(); });
     settings.SetUpdates(&updates);
     Host::TrayIcon tray {instance, renderer, panels, settings};
+    // A document's page count arrived, or a reload moved its page: the
+    // panels take the page (M8b, DOC-1), and the settings window and the
+    // quick menu show it. Cleared before any of them goes (it waits for a
+    // call in progress), as the documents' threads outlive them.
+    documentStatus->SetOnChange([&settings, &quickMenu, &tray] {
+      tray.PostDocumentsChanged();
+      settings.PostInvalidate();
+      quickMenu.PostRebuild();
+    });
+    struct ForgetDocumentStatus {
+      Documents::StatusBoard& mBoard;
+      ~ForgetDocumentStatus() {
+        mBoard.SetOnChange({});
+      }
+    } forgetDocumentStatus {*documentStatus};
+    // What came in before
+    panels.SyncDocumentPages();
+    settings.PostInvalidate();
     // Test instances only log notifications: tests never put them on the
     // desktop
     const auto notify = [&](Host::TrayIcon::Notice notice, const char* name, std::wstring_view title,

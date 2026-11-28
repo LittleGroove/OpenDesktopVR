@@ -153,6 +153,12 @@ odvr_test(profiles-test SOURCES profiles-test.cpp DEPS odvr::hostcore)
 # made by the test; the source draws on the GPU, or WARP
 odvr_test(document-test SOURCES document-test.cpp DEPS odvr::documents windowscodecs)
 set_tests_properties(document-test PROPERTIES TIMEOUT 180)
+# The real host keeping a folder panel's page by its identity across a
+# reload, and saving it (M8b, ADR-048, DOC-1)
+odvr_test(document-host-test NO_CTEST SOURCES document-host-test.cpp DEPS odvr::settings odvr::core)
+add_dependencies(document-host-test OpenDesktopVR)
+add_test(NAME document-host-test COMMAND document-host-test $<TARGET_FILE:OpenDesktopVR>)
+set_tests_properties(document-host-test PROPERTIES TIMEOUT 120)
 # The installer's parts (M7a, ADR-043): versions, the payload, files, the
 # shortcut, Apps and Features, Store apps' access, in a private folder and key
 odvr_test(install-test SOURCES install-test.cpp DEPS odvr::install odvr::core ole32)

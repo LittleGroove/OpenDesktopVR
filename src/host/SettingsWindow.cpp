@@ -2247,6 +2247,8 @@ void SettingsWindow::RunPendingDialog() {
         }
         panel->mDocumentPath = path->wstring();
         panel->mPage = 0;
+        panel->mPageFile.clear();// the old folder's page identity means nothing here (DOC-1)
+        panel->mFilePage = 0;
         mPanels.Update(*panel);
         mFieldsFor = 0;// the name field reads the panel again
       }

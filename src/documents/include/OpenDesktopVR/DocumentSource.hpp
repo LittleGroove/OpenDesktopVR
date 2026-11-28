@@ -11,9 +11,13 @@
 // - A page that can't be drawn, or a document that can't be opened, shows
 //   why on the panel (DOC-3). A document that may open later (not there
 //   yet, or in use) is tried again every few seconds.
+// - M8b (ADR-048): the thread watches the file or folder, and a change
+//   shows it again on the same page (DOC-1, DOC-4 to DOC-6). The old one
+//   stays up until the new one is complete; unchanged files stay drawn.
 #pragma once
 
 #include <OpenDesktopVR/ContentSource.hpp>
+#include <OpenDesktopVR/Document.hpp>
 #include <OpenDesktopVR/DocumentStatus.hpp>
 #include <OpenDesktopVR/GpuDevice.hpp>
 #include <OpenDesktopVR/PageCache.hpp>
@@ -37,6 +41,9 @@ struct DocumentSourceOptions {
   std::wstring mName;// for the panel and logs
   uint64_t mPanelID {0};
   Render::PageView mView;
+  // A folder's saved page identity (DOC-1): used before mView's page, which
+  // counts only if its file is gone
+  PageKey mStartKey;
   std::shared_ptr<StatusBoard> mBoard;// may be null
   std::size_t mCacheBytes {DefaultCacheBytes};
 };
@@ -68,6 +75,8 @@ class DocumentSource final : public Render::ContentSource {
   }
   // Tests (any thread): pages drawn so far, and how many were drawn ahead
   uint64_t PagesDrawn() const;
+  // Tests (any thread): what the board was last told
+  DocumentStatus Status() const;
 
  private:
   struct Shared;

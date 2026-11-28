@@ -47,4 +47,16 @@ void PageCache::Clear() noexcept {
   mBytes = 0;
 }
 
+void PageCache::Renumber(const std::function<std::optional<uint32_t>(uint32_t)>& to) {
+  for (auto it = mEntries.begin(); it != mEntries.end();) {
+    if (const auto page = to(it->mPage)) {
+      it->mPage = *page;
+      ++it;
+    } else {
+      mBytes -= it->mImage->Bytes();
+      it = mEntries.erase(it);
+    }
+  }
+}
+
 }// namespace OpenDesktopVR::Documents

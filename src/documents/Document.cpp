@@ -11,13 +11,18 @@
 #include <winrt/Windows.Data.Pdf.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace OpenDesktopVR::Documents {
@@ -66,6 +71,14 @@ namespace {
 
 // ---- Reading files -----------------------------------------------------------
 
+Problem Missing() {
+  return {.mText = "Can't find it", .mRetry = true, .mMissing = true};
+}
+
+Problem InUse() {
+  return {.mText = "Another program has it open", .mRetry = true, .mInUse = true};
+}
+
 std::expected<std::vector<uint8_t>, Problem> ReadWhole(const fs::path& path) {
   // Shared every way: a writer, or a sync tool replacing the file, isn't
   // stopped by us
@@ -78,10 +91,10 @@ std::expected<std::vector<uint8_t>, Problem> ReadWhole(const fs::path& path) {
       case ERROR_PATH_NOT_FOUND:
       case ERROR_NOT_READY:
       case ERROR_BAD_NETPATH:
-        return std::unexpected(Problem {"Can't find it", true});
+        return std::unexpected(Missing());
       case ERROR_SHARING_VIOLATION:
       case ERROR_LOCK_VIOLATION:
-        return std::unexpected(Problem {"Another program has it open", true});
+        return std::unexpected(InUse());
       case ERROR_ACCESS_DENIED:
         return std::unexpected(Problem {"Windows won't let it be read (access denied)", false});
       default:
@@ -170,8 +183,37 @@ std::string Hresult(const winrt::hresult_error& error) {
 struct OpenPdf {
   PdfDocument mPdf {nullptr};
   InMemoryRandomAccessStream mStream {nullptr};
+  std::size_t mBytes {0};// the private copy's size
 };
 
+// Why Windows' PDF reader refused a file
+Problem PdfProblem(const fs::path& path, const winrt::hresult_error& error) {
+  const auto code = error.code();
+  if (code == HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD)) {
+    return {"It needs a password, which isn't supported yet", false};
+  }
+  if (code == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || code == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+    return Missing();
+  }
+  if (code == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) || code == HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION)) {
+    return InUse();
+  }
+  if (code == E_ACCESSDENIED) {
+    // Windows' file stream says this for a file another program holds
+    // too: opening it plainly tells the two apart
+    winrt::file_handle probe {CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    const auto why = probe ? ERROR_SHARING_VIOLATION : GetLastError();
+    if (why == ERROR_ACCESS_DENIED) {
+      return {"Windows won't let it be read (access denied)", false};
+    }
+    return why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND ? Missing() : InUse();
+  }
+  Log::Info("Documents: Windows couldn't read {} as a PDF ({})", StringUtil::Narrow(path.filename().wstring()), Hresult(error));
+  return {"Windows can't read it as a PDF (damaged?)", true};
+}
+
+// Read whole, for drawing (DOC-7: the private copy)
 std::expected<OpenPdf, Problem> LoadPdf(const fs::path& path, Canceller& canceller) {
   auto bytes = ReadWhole(path);
   if (!bytes) {
@@ -179,6 +221,7 @@ std::expected<OpenPdf, Problem> LoadPdf(const fs::path& path, Canceller& cancell
   }
   try {
     OpenPdf open;
+    open.mBytes = bytes->size();
     open.mStream = ToStream(*bytes, canceller);
     bytes->clear();
     bytes->shrink_to_fit();
@@ -193,12 +236,97 @@ std::expected<OpenPdf, Problem> LoadPdf(const fs::path& path, Canceller& cancell
     if (canceller.Cancelled()) {
       throw winrt::hresult_canceled();
     }
-    if (error.code() == HRESULT_FROM_WIN32(ERROR_WRONG_PASSWORD)) {
-      return std::unexpected(Problem {"It needs a password, which isn't supported yet", false});
-    }
-    Log::Info("Documents: Windows couldn't read {} as a PDF ({})", StringUtil::Narrow(path.filename().wstring()), Hresult(error));
-    return std::unexpected(Problem {"Windows can't read it as a PDF (damaged?)", true});
+    return std::unexpected(PdfProblem(path, error));
   }
+}
+
+// Counted in place (ADR-048): the reader reads only what it needs, through
+// a stream that lets other programs read, write and rename over the file,
+// and lets go at once. Ten 215 MB PDFs: 45 ms, against 1.5 s read whole.
+std::expected<uint32_t, Problem> CountPdfPages(const fs::path& path, Canceller& canceller) {
+  try {
+    auto stream = canceller.Wait(FileRandomAccessStream::OpenAsync(path.wstring(), winrt::Windows::Storage::FileAccessMode::Read,
+      winrt::Windows::Storage::StorageOpenOptions::AllowReadersAndWriters, FileOpenDisposition::OpenExisting));
+    auto pdf = canceller.Wait(PdfDocument::LoadFromStreamAsync(stream));
+    const uint32_t pages = pdf.PageCount();
+    pdf = nullptr;
+    stream.Close();
+    if (pages == 0) {
+      return std::unexpected(Problem {"It has no pages", true});
+    }
+    return pages;
+  } catch (const winrt::hresult_canceled&) {
+    throw;
+  } catch (const winrt::hresult_error& error) {
+    if (canceller.Cancelled()) {
+      throw winrt::hresult_canceled();
+    }
+    return std::unexpected(PdfProblem(path, error));
+  }
+}
+
+// ---- Page counts remembered (DOC-12) -------------------------------------------
+
+constexpr std::size_t MaxRememberedCounts = 4096;
+
+struct CountMemory {
+  struct Remembered {
+    uint64_t mSize {0};
+    int64_t mWriteTime {0};
+    uint32_t mPages {0};
+    uint64_t mUsed {0};// when last used, by mClock
+  };
+  std::mutex mMutex;
+  std::unordered_map<std::wstring, Remembered> mCounts;
+  uint64_t mClock {0};
+  std::atomic<uint64_t> mHits {0};
+};
+
+CountMemory& Counts() {
+  static CountMemory memory;
+  return memory;
+}
+
+std::optional<uint32_t> RememberedCount(const fs::path& path, const DocumentFile& file) {
+  auto& memory = Counts();
+  std::scoped_lock lock(memory.mMutex);
+  const auto found = memory.mCounts.find(path.wstring());
+  if (found == memory.mCounts.end() || found->second.mSize != file.mSize || found->second.mWriteTime != file.mWriteTime) {
+    return std::nullopt;
+  }
+  found->second.mUsed = ++memory.mClock;
+  memory.mHits.fetch_add(1, std::memory_order_relaxed);
+  return found->second.mPages;
+}
+
+void RememberCount(const fs::path& path, const DocumentFile& file, uint32_t pages) {
+  auto& memory = Counts();
+  std::scoped_lock lock(memory.mMutex);
+  auto key = path.wstring();
+  if (memory.mCounts.size() >= MaxRememberedCounts && !memory.mCounts.contains(key)) {
+    const auto oldest =
+      std::ranges::min_element(memory.mCounts, [](const auto& a, const auto& b) { return a.second.mUsed < b.second.mUsed; });
+    memory.mCounts.erase(oldest);
+  }
+  memory.mCounts[std::move(key)] = {file.mSize, file.mWriteTime, pages, ++memory.mClock};
+}
+
+// A file's size and last write time, or nothing if it can't be read
+std::optional<DocumentFile> Identify(const fs::path& path) {
+  WIN32_FILE_ATTRIBUTE_DATA data {};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    return std::nullopt;
+  }
+  DocumentFile file;
+  file.mName = path.filename().wstring();
+  file.mSize = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+  file.mWriteTime = static_cast<int64_t>((static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32)
+    | data.ftLastWriteTime.dwLowDateTime);
+  return file;
+}
+
+bool SameName(const std::wstring& a, const std::wstring& b) noexcept {
+  return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
 std::expected<PageImage, std::string> DrawPdfPage(const PdfDocument& pdf, uint32_t index, uint32_t width, Canceller& canceller) {
@@ -269,19 +397,39 @@ std::expected<PageImage, std::string> DrawImage(const fs::path& path, uint32_t w
 
 // ---- Document ----------------------------------------------------------------
 
+bool DocumentFile::SameAs(const DocumentFile& other) const noexcept {
+  return mSize == other.mSize && mWriteTime == other.mWriteTime && SameName(mName, other.mName);
+}
+
+uint64_t PageCountsRemembered() noexcept {
+  return Counts().mHits.load(std::memory_order_relaxed);
+}
+
+void ForgetPageCounts() noexcept {
+  auto& memory = Counts();
+  std::scoped_lock lock(memory.mMutex);
+  memory.mCounts.clear();
+}
+
 struct Document::Impl {
   struct Entry {
     fs::path mPath;
     FileKind mKind {FileKind::None};
-    uint32_t mFirstPage {0};
-    uint32_t mPageCount {1};
     std::string mProblem;// it couldn't be opened: its one page says why
   };
-  std::vector<Entry> mEntries;
+  std::vector<Entry> mEntries;// alongside mFiles
+  std::vector<DocumentFile> mFiles;
   uint32_t mPageCount {0};
-  // One PDF open at a time (a folder's others are opened when reached)
-  std::size_t mOpenEntry {SIZE_MAX};
-  OpenPdf mOpen;
+  bool mFolder {false};
+  OpenStats mStats;
+  // PDFs read for drawing, the last used first: two at most, together
+  // within one file's limit, so pages drawn ahead across the boundary
+  // between two files don't read them again and again
+  struct Opened {
+    std::size_t mEntry {0};
+    OpenPdf mPdf;
+  };
+  std::vector<Opened> mOpen;
 };
 
 Document::Document() : mImpl(std::make_unique<Impl>()) {
@@ -294,17 +442,68 @@ uint32_t Document::PageCount() const noexcept {
   return mImpl->mPageCount;
 }
 
-std::expected<std::unique_ptr<Document>, Problem> Document::Open(const fs::path& path, Canceller& canceller) {
+bool Document::IsFolder() const noexcept {
+  return mImpl->mFolder;
+}
+
+const std::vector<DocumentFile>& Document::Files() const noexcept {
+  return mImpl->mFiles;
+}
+
+const OpenStats& Document::Stats() const noexcept {
+  return mImpl->mStats;
+}
+
+std::size_t Document::FileOf(uint32_t page) const {
+  const auto& files = mImpl->mFiles;
+  const auto after = std::ranges::upper_bound(files, page, {}, &DocumentFile::mFirstPage);
+  return after == files.begin() ? 0 : static_cast<std::size_t>(after - files.begin()) - 1;
+}
+
+PageKey Document::KeyOf(uint32_t page) const {
+  if (!mImpl->mFolder || mImpl->mFiles.empty()) {
+    return {{}, page};
+  }
+  const auto& file = mImpl->mFiles[FileOf(page)];
+  return {file.mName, page - file.mFirstPage};
+}
+
+uint32_t Document::PageFor(const PageKey& key) const {
+  const auto& impl = *mImpl;
+  if (impl.mPageCount == 0) {
+    return 0;
+  }
+  if (!impl.mFolder) {
+    return std::min(key.mPage, impl.mPageCount - 1);
+  }
+  for (const auto& file: impl.mFiles) {
+    if (SameName(file.mName, key.mFile)) {
+      return file.mFirstPage + std::min(key.mPage, file.mPageCount - 1);
+    }
+  }
+  // Gone: the file after it takes its place
+  for (const auto& file: impl.mFiles) {
+    if (NaturalLess(key.mFile, file.mName)) {
+      return file.mFirstPage;
+    }
+  }
+  return impl.mPageCount - 1;
+}
+
+std::expected<std::unique_ptr<Document>, Problem> Document::Open(const fs::path& given, Canceller& canceller) {
   std::unique_ptr<Document> document {new Document()};
   auto& impl = *document->mImpl;
   std::error_code error;
-  const bool folder = fs::is_directory(path, error);
-  if (!folder && !fs::exists(path, error)) {
-    return std::unexpected(Problem {"Can't find it", true});
+  // Windows' file streams want a whole path
+  auto path = fs::absolute(given, error);
+  if (error) {
+    path = given;
   }
+  const bool folder = fs::is_directory(path, error);
+  impl.mFolder = folder;
+  std::vector<std::pair<Impl::Entry, DocumentFile>> found;
   if (folder) {
     // Its documents and images, not its subfolders, in Explorer's order
-    std::vector<Impl::Entry> found;
     for (fs::directory_iterator it {path, fs::directory_options::skip_permission_denied, error}, end; !error && it != end;
          it.increment(error)) {
       std::error_code fileError;
@@ -315,54 +514,81 @@ std::expected<std::unique_ptr<Document>, Problem> Document::Open(const fs::path&
       if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))) {
         continue;
       }
-      if (const auto kind = KindOf(it->path()); kind != FileKind::None) {
-        found.push_back({it->path(), kind});
+      const auto kind = KindOf(it->path());
+      if (kind == FileKind::None) {
+        continue;
       }
+      // From the folder's listing: no file is opened for these
+      DocumentFile file;
+      file.mName = it->path().filename().wstring();
+      file.mSize = it->file_size(fileError);
+      file.mWriteTime = it->last_write_time(fileError).time_since_epoch().count();
+      found.push_back({{it->path(), kind, {}}, std::move(file)});
     }
     if (error && found.empty()) {
       return std::unexpected(Problem {"Can't read the folder", true});
     }
-    std::ranges::sort(found, [](const auto& a, const auto& b) { return NaturalLess(a.mPath.filename().wstring(), b.mPath.filename().wstring()); });
+    std::ranges::sort(found, [](const auto& a, const auto& b) { return NaturalLess(a.second.mName, b.second.mName); });
     if (found.size() > MaxFolderFiles) {
       Log::Info("Documents: a folder has {} files to show; the first {} are used", found.size(), MaxFolderFiles);
       found.resize(MaxFolderFiles);
     }
-    impl.mEntries = std::move(found);
+    if (found.empty()) {
+      return std::unexpected(Problem {"There are no PDFs or images in the folder", true});
+    }
   } else {
+    const auto file = Identify(path);
+    if (!file) {
+      return std::unexpected(Missing());
+    }
     const auto kind = KindOf(path);
     if (kind == FileKind::None) {
       return std::unexpected(Problem {"It isn't a PDF or an image Windows can read", false});
     }
-    impl.mEntries.push_back({path, kind});
+    found.push_back({{path, kind, {}}, *file});
   }
-  if (impl.mEntries.empty()) {
-    return std::unexpected(Problem {"There are no PDFs or images in the folder", true});
-  }
-  // Page counts: each PDF opened once now (a folder's are let go again)
+  // Page counts: remembered, or counted in place
   uint64_t pages = 0;
-  for (std::size_t i = 0; i < impl.mEntries.size(); ++i) {
-    auto& entry = impl.mEntries[i];
-    entry.mFirstPage = static_cast<uint32_t>(pages);
-    entry.mPageCount = 1;
+  for (auto& [entry, file]: found) {
+    file.mFirstPage = static_cast<uint32_t>(pages);
+    file.mPageCount = 1;
     if (entry.mKind == FileKind::Pdf) {
-      auto open = LoadPdf(entry.mPath, canceller);
-      if (!open) {
-        if (!folder) {
-          return std::unexpected(open.error());
-        }
-        entry.mProblem = std::format("{}: {}", StringUtil::Narrow(entry.mPath.filename().wstring()), open.error().mText);
+      std::expected<uint32_t, Problem> count = std::unexpected(Problem {});
+      if (file.mSize == 0) {
+        count = std::unexpected(Problem {"It's empty", true});
+      } else if (file.mSize > MaxFileBytes) {
+        count = std::unexpected(Problem {std::format("It's larger than {} MB", MaxFileBytes >> 20), false});
+      } else if (const auto remembered = RememberedCount(entry.mPath, file)) {
+        count = *remembered;
+        ++impl.mStats.mRemembered;
       } else {
-        entry.mPageCount = open->mPdf.PageCount();
-        if (!folder) {
-          impl.mOpen = std::move(*open);
-          impl.mOpenEntry = i;
+        count = CountPdfPages(entry.mPath, canceller);
+        if (count) {
+          RememberCount(entry.mPath, file, *count);
+          ++impl.mStats.mCounted;
         }
       }
+      if (!count) {
+        if (!folder) {
+          return std::unexpected(count.error());
+        }
+        if (count.error().mMissing) {
+          continue;// deleted since the folder was listed: the next rescan has it right
+        }
+        entry.mProblem = std::format("{}: {}", StringUtil::Narrow(file.mName), count.error().mText);
+      } else {
+        file.mPageCount = *count;
+      }
     }
-    pages += entry.mPageCount;
+    pages += file.mPageCount;
     if (pages > UINT32_MAX / 2) {
       return std::unexpected(Problem {"It has too many pages", false});
     }
+    impl.mEntries.push_back(std::move(entry));
+    impl.mFiles.push_back(std::move(file));
+  }
+  if (impl.mFiles.empty()) {
+    return std::unexpected(Problem {"There are no PDFs or images in the folder", true});
   }
   impl.mPageCount = static_cast<uint32_t>(pages);
   return document;
@@ -373,9 +599,9 @@ std::expected<PageImage, std::string> Document::Draw(uint32_t page, uint32_t wid
   if (page >= impl.mPageCount) {
     return std::unexpected(std::string {"There's no such page"});
   }
-  const auto after = std::ranges::upper_bound(impl.mEntries, page, {}, &Impl::Entry::mFirstPage);
-  const auto index = static_cast<std::size_t>(after - impl.mEntries.begin()) - 1;
+  const auto index = FileOf(page);
   const auto& entry = impl.mEntries[index];
+  const auto& file = impl.mFiles[index];
   if (!entry.mProblem.empty()) {
     return std::unexpected(entry.mProblem);
   }
@@ -383,21 +609,29 @@ std::expected<PageImage, std::string> Document::Draw(uint32_t page, uint32_t wid
     if (entry.mKind == FileKind::Image) {
       return DrawImage(entry.mPath, width, canceller);
     }
-    if (impl.mOpenEntry != index) {
-      impl.mOpen = {};// the last one goes, here (DOC-7)
-      impl.mOpenEntry = SIZE_MAX;
-      auto open = LoadPdf(entry.mPath, canceller);
-      if (!open) {
-        return std::unexpected(open.error().mText);
+    auto open = std::ranges::find(impl.mOpen, index, &Impl::Opened::mEntry);
+    if (open == impl.mOpen.end()) {
+      // Room for it: the last used one stays only if both fit one file's
+      // limit; the others go, here (DOC-7)
+      if (!impl.mOpen.empty() && impl.mOpen.front().mPdf.mBytes + file.mSize <= MaxFileBytes) {
+        impl.mOpen.resize(1);
+      } else {
+        impl.mOpen.clear();
       }
-      impl.mOpen = std::move(*open);
-      impl.mOpenEntry = index;
+      auto loaded = LoadPdf(entry.mPath, canceller);
+      if (!loaded) {
+        return std::unexpected(loaded.error().mText);
+      }
+      impl.mOpen.insert(impl.mOpen.begin(), Impl::Opened {index, std::move(*loaded)});
+    } else if (open != impl.mOpen.begin()) {
+      std::rotate(impl.mOpen.begin(), open, open + 1);
     }
-    const uint32_t inFile = page - entry.mFirstPage;
-    if (inFile >= impl.mOpen.mPdf.PageCount()) {
+    const auto& pdf = impl.mOpen.front().mPdf.mPdf;
+    const uint32_t inFile = page - file.mFirstPage;
+    if (inFile >= pdf.PageCount()) {
       return std::unexpected(std::string {"There's no such page"});
     }
-    return DrawPdfPage(impl.mOpen.mPdf, inFile, width, canceller);
+    return DrawPdfPage(pdf, inFile, width, canceller);
   } catch (const winrt::hresult_canceled&) {
     throw;
   } catch (const winrt::hresult_error& error) {

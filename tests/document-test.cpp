@@ -23,6 +23,7 @@
 //   document-test
 
 #include "check.hpp"
+#include "make-pdf.hpp"
 #include "save-png.hpp"
 
 #include <OpenDesktopVR/Document.hpp>
@@ -31,6 +32,7 @@
 #include <OpenDesktopVR/DocumentStatus.hpp>
 #include <OpenDesktopVR/GpuDevice.hpp>
 #include <OpenDesktopVR/PageCache.hpp>
+#include <OpenDesktopVR/StringUtil.hpp>
 
 #include <winrt/Windows.Data.Pdf.h>
 
@@ -56,58 +58,9 @@ namespace fs = std::filesystem;
 namespace {
 
 int gSkipped = 0;
+std::wstring gLastMessage;// the last message seen where a page was wanted
 
 // ---- Making files ------------------------------------------------------------
-
-struct PageSpec {
-  float mWidth {612};// points, as PDF counts them
-  float mHeight {792};
-  uint32_t mColor {0xFF0000};// 0xRRGGBB, the whole page
-  bool mText {true};
-};
-
-// A PDF of these pages: each one filled with its colour, with a line of
-// text, written by hand (with its cross-reference table's byte offsets)
-std::string MakePdf(std::span<const PageSpec> pages) {
-  std::string out = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
-  std::vector<std::size_t> offsets;
-  const auto object = [&](const std::string& body) {
-    offsets.push_back(out.size());
-    out += std::format("{} 0 obj\n{}\nendobj\n", offsets.size(), body);
-  };
-  const auto pageObject = [](std::size_t i) { return 4 + 2 * i; };
-  object("<< /Type /Catalog /Pages 2 0 R >>");
-  std::string kids;
-  for (std::size_t i = 0; i < pages.size(); ++i) {
-    kids += std::format("{} 0 R ", pageObject(i));
-  }
-  object(std::format("<< /Type /Pages /Kids [{}] /Count {} >>", kids, pages.size()));
-  object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-  for (std::size_t i = 0; i < pages.size(); ++i) {
-    const auto& page = pages[i];
-    object(std::format("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:g} {:g}] /Contents {} 0 R "
-                       "/Resources << /Font << /F1 3 0 R >> >> >>",
-      page.mWidth, page.mHeight, pageObject(i) + 1));
-    auto content = std::format("{:.4f} {:.4f} {:.4f} rg 0 0 {:g} {:g} re f", ((page.mColor >> 16) & 0xFF) / 255.0,
-      ((page.mColor >> 8) & 0xFF) / 255.0, (page.mColor & 0xFF) / 255.0, page.mWidth, page.mHeight);
-    if (page.mText) {
-      content += std::format("\nBT 0 0 0 rg /F1 18 Tf 36 36 Td (Page {} of {}) Tj ET", i + 1, pages.size());
-    }
-    object(std::format("<< /Length {} >>\nstream\n{}\nendstream", content.size(), content));
-  }
-  const auto xref = out.size();
-  out += std::format("xref\n0 {}\n0000000000 65535 f \n", offsets.size() + 1);
-  for (const auto offset: offsets) {
-    out += std::format("{:010} 00000 n \n", offset);
-  }
-  out += std::format("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", offsets.size() + 1, xref);
-  return out;
-}
-
-void WriteBytes(const fs::path& path, std::string_view bytes) {
-  std::ofstream file {path, std::ios::binary | std::ios::trunc};
-  file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
 
 // An image: the left half one colour, the right half another
 void WritePng(const fs::path& path, uint32_t width, uint32_t height, uint32_t left, uint32_t right) {
@@ -546,6 +499,211 @@ int wmain() {
       }
       const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       Check(ms < 2000, std::format("gone in {:.0f} ms", ms));
+    });
+
+    // ---- M8b: reloads (ADR-048) ----
+
+    // `count` pages, page i in Colors[(i + shift) % 6]
+    const auto pdfOf = [](std::size_t count, std::size_t shift) {
+      std::vector<PageSpec> specs(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        specs[i].mColor = Colors[(i + shift) % std::size(Colors)];
+      }
+      return MakePdf(specs);
+    };
+    // A page shown, in that colour; a message ever shown meanwhile is noted
+    const auto showsPage = [](uint32_t page, uint32_t color, bool& message) {
+      return [page, color, &message](const DocumentSource::Shown& shown) {
+        if (!shown.mImage) {
+          message = true;
+          gLastMessage = shown.mMessage;
+          return false;
+        }
+        return shown.mPage == page && Near(PageColor(*shown.mImage), color);
+      };
+    };
+
+    Scenario("M8b: a PDF rewritten in place is shown again on its page, never a message between (DOC-1, ADR-048)", [&] {
+      const auto path = root / L"Checklist.pdf";
+      WriteBytes(path, pdfOf(5, 0));
+      DocumentSource source {*gpu, {.mPath = path, .mName = L"Checklist", .mPanelID = 20, .mView = {3, 630}}, [] {}};
+      bool message = false;
+      if (!Check(WaitShown(source, [](const auto& shown) { return shown.mImage && shown.mPage == 3; }, 20s), "page 4 shown")) {
+        return;
+      }
+      const auto opened = source.Status().mLayout;
+      const auto start = std::chrono::steady_clock::now();
+      WriteBytes(path, pdfOf(6, 1));
+      Check(WaitShown(source, showsPage(3, Colors[4], message), 10s), "rewritten: page 4 again, in its new colour");
+      const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      Check(!message, "never a message in between: the old page stayed up until the new one was drawn");
+      Check(ms < 2000, std::format("seen and shown in {:.0f} ms (a change waits 250 ms for more)", ms));
+      const auto status = source.Status();
+      Check(status.mState == DocumentState::Ready && status.mPageCount == 6 && status.mPage == 3 && status.mLayout == opened + 1,
+        std::format("the board: 6 pages, page 4, reloaded once ({} pages, page {}, layout {} after {})", status.mPageCount,
+          status.mPage + 1, status.mLayout, opened));
+      Check(source.StatsText().find("reloaded 1 time") != std::string::npos, "the stats line counts the reload: " + source.StatsText());
+
+      WriteBytes(path, pdfOf(2, 2));
+      message = false;
+      Check(WaitShown(source, showsPage(1, Colors[3], message), 10s), "rewritten shorter: its last page, page 2");
+      Check(!message && source.Status().mPage == 1, "no message, and the board says page 2: the host follows it there");
+
+      // A burst of writes, 20 ms apart: covered by one reload, or two if
+      // the last came in during the first (DOC-4)
+      const auto before = source.Status().mLayout;
+      for (int i = 0; i < 10; ++i) {
+        WriteBytes(path, pdfOf(4, static_cast<std::size_t>(i)));
+        std::this_thread::sleep_for(20ms);
+      }
+      std::this_thread::sleep_for(1500ms);
+      const auto reloads = source.Status().mLayout - before;
+      Check(reloads >= 1 && reloads <= 2, std::format("ten writes in 200 ms: {} reload{}", reloads, reloads == 1 ? "" : "s"));
+      Check(WaitShown(source, showsPage(1, Colors[(1 + 9) % std::size(Colors)], message), 10s), "the last write's page 2 shown");
+    });
+
+    Scenario("M8b: a folder keeps the page by its file: one added before it, then its file removed (DOC-1, DOC-4)", [&] {
+      const auto folder = root / L"Charts";
+      fs::create_directories(folder);
+      WriteBytes(folder / L"b.pdf", pdfOf(3, 0));
+      WriteBytes(folder / L"c.pdf", pdfOf(2, 3));// pages 4 and 5: Colors[3], Colors[4]
+      WriteBytes(folder / L"d.pdf", pdfOf(1, 5));// page 6: Colors[5]
+      DocumentSource source {*gpu, {.mPath = folder, .mName = L"Charts", .mPanelID = 21, .mView = {4, 630}}, [] {}};
+      bool message = false;
+      if (!Check(WaitShown(source, showsPage(4, Colors[4], message), 20s), "page 5 shown: c.pdf's second")) {
+        return;
+      }
+      message = false;// "Opening..." came first
+      auto status = source.Status();
+      Check(status.mFile == L"c.pdf" && status.mFilePage == 1, "its identity on the board: c.pdf, its page 2");
+      const auto drawnImage = source.ShownNow().mImage;
+      const auto drawn = source.PagesDrawn();
+
+      WriteBytes(folder / L"a.pdf", pdfOf(2, 0));
+      Check(WaitShown(source, [](const auto& shown) { return shown.mPage == 6; }, 10s), "a.pdf added: now page 7, the same page");
+      Check(!message && source.ShownNow().mImage == drawnImage,
+        "unchanged files stay drawn: the very same image, under its new number, no message");
+      status = source.Status();
+      Check(status.mPageCount == 8 && status.mPage == 6 && status.mFile == L"c.pdf" && status.mFilePage == 1,
+        std::format("the board: 8 pages, page 7, still c.pdf's page 2 ({} pages, page {})", status.mPageCount, status.mPage + 1));
+      std::printf("    pages drawn across the reload: %llu (the one in view wasn't drawn again)\n",
+        static_cast<unsigned long long>(source.PagesDrawn() - drawn));
+
+      // Opened again with the saved identity: it comes first
+      {
+        DocumentSource again {*gpu, {.mPath = folder, .mName = L"Charts", .mPanelID = 22, .mView = {0, 630}, .mStartKey = {L"c.pdf", 1}},
+          [] {}};
+        Check(WaitShown(again, showsPage(6, Colors[4], message), 20s), "a saved c.pdf page 2 opens on page 7, whatever page says");
+        DocumentSource gone {*gpu, {.mPath = folder, .mName = L"Charts", .mPanelID = 23, .mView = {0, 630}, .mStartKey = {L"bb.pdf", 0}},
+          [] {}};
+        Check(WaitShown(gone, showsPage(5, Colors[3], message), 20s), "a saved file that's gone: the first page of the one after it");
+      }
+
+      message = false;// the two opened again said "Opening..." first
+      fs::remove(folder / L"c.pdf");
+      Check(WaitShown(source, showsPage(5, Colors[5], message), 10s), "c.pdf removed: the first page of d.pdf, the file after it");
+      Check(!message, message ? "a message in between: " + StringUtil::Narrow(gLastMessage) : "no message in between");
+    });
+
+    Scenario("M8b: a file held without sharing: the old page stays up, then the new one; after about 5 s it's said (DOC-5)", [&] {
+      const auto path = root / L"Held.pdf";
+      WriteBytes(path, pdfOf(3, 0));
+      DocumentSource source {*gpu, {.mPath = path, .mName = L"Held", .mPanelID = 24, .mView = {1, 630}}, [] {}};
+      bool message = false;
+      if (!Check(WaitShown(source, showsPage(1, Colors[1], message), 20s), "page 2 shown")) {
+        return;
+      }
+      message = false;// "Opening..." came first
+      WriteBytes(path, pdfOf(3, 2));
+      winrt::file_handle held {CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+      Check(static_cast<bool>(held), "rewritten, then held by a program that shares nothing");
+      std::this_thread::sleep_for(1500ms);
+      source.Prepare();
+      Check(source.ShownNow().mImage && Near(PageColor(*source.ShownNow().mImage), Colors[1]),
+        "1.5 s later: the old page still up, no message");
+      held.close();
+      Check(WaitShown(source, showsPage(1, Colors[3], message), 3s), "let go: the new page 2 within a moment");
+      Check(!message, "no message all along");
+
+      WriteBytes(path, pdfOf(3, 4));
+      held.attach(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      Check(static_cast<bool>(held), std::format("rewritten again, and held again (error {})", held ? 0 : GetLastError()));
+      const auto start = std::chrono::steady_clock::now();
+      const bool said = WaitShown(source, [](const auto& shown) { return shown.mMessage.find(L"Another program has it open") != std::wstring::npos; }, 10s);
+      const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      const auto heldStatus = source.Status();
+      Check(said && seconds >= 4.5, std::format("held on: said after {:.1f} s (about 5){}", seconds,
+        said ? "" : std::format("; the board: state {}, layout {}, '{}'", static_cast<int>(heldStatus.mState), heldStatus.mLayout, heldStatus.mProblem)));
+      held.close();
+      const auto now = TimeUtil::Now();
+      for (int second = 0; second < RetrySeconds; ++second) {
+        source.Maintain(now);
+      }
+      Check(WaitShown(source, showsPage(1, Colors[5], message), 10s), "let go, the 5 s retry shows the new page");
+    });
+
+    Scenario("M8b: a deleted file coming back is seen at once, well within the 5 s retry (DOC-5)", [&] {
+      const auto path = root / L"Comes back.pdf";
+      WriteBytes(path, pdfOf(2, 0));
+      DocumentSource source {*gpu, {.mPath = path, .mName = L"Comes back", .mPanelID = 25, .mView = {1, 630}}, [] {}};
+      bool message = false;
+      if (!Check(WaitShown(source, showsPage(1, Colors[1], message), 20s), "page 2 shown")) {
+        return;
+      }
+      fs::remove(path);
+      const auto start = std::chrono::steady_clock::now();
+      const bool said = WaitShown(source, [](const auto& shown) { return shown.mMessage.find(L"Can't find it") != std::wstring::npos; }, 10s);
+      const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      Check(said && seconds >= 4.5, std::format("deleted: the old page stays up, and it's said after {:.1f} s", seconds));
+      const auto back = std::chrono::steady_clock::now();
+      WriteBytes(path, pdfOf(2, 2));
+      Check(WaitShown(source, showsPage(1, Colors[3], message), 3s), "back: shown again, with no retry asked for");
+      const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - back).count();
+      Check(ms < 2000, std::format("in {:.0f} ms: seen by the watch, not the 5 s retry", ms));
+    });
+
+    Scenario("M8b: page counts are remembered, so a reopen counts nothing (DOC-12)", [&] {
+      ForgetPageCounts();
+      const auto first = Document::Open(manual, canceller);
+      const auto second = Document::Open(manual, canceller);
+      if (!Check(first && second, "opened twice")) {
+        return;
+      }
+      Check((*first)->Stats().mCounted == 1 && (*first)->Stats().mRemembered == 0, "the first open counts the PDF");
+      Check((*second)->Stats().mCounted == 0 && (*second)->Stats().mRemembered == 1 && (*second)->PageCount() == 300,
+        "the second remembers its 300 pages");
+      const auto folder = root / L"Charts";
+      const auto listed = Document::Open(folder, canceller);
+      const auto again = Document::Open(folder, canceller);
+      if (Check(listed && again, "a folder opened twice")) {
+        Check((*again)->Stats().mCounted == 0 && (*again)->Stats().mRemembered == (*again)->Files().size(),
+          std::format("the second time, all {} files remembered", (*again)->Files().size()));
+        Check((*again)->KeyOf(0) == PageKey {L"a.pdf", 0} && (*again)->PageFor({L"b.pdf", 2}) == 4
+            && (*again)->PageFor({L"b.pdf", 99}) == 4 && (*again)->PageFor({L"zz.pdf", 0}) == (*again)->PageCount() - 1,
+          "identities: a.pdf's first page is page 1; b.pdf's third is page 5, and past its end too; after the last file, the last page");
+      }
+      const auto single = Document::Open(manual, canceller);
+      Check(single && (*single)->KeyOf(41) == PageKey {{}, 41} && (*single)->PageFor({{}, 999}) == 299,
+        "a single file: a page is known by its number alone, kept within the document");
+      // Changed: counted again
+      std::this_thread::sleep_for(20ms);
+      WriteBytes(manual, MakePdf(std::array {PageSpec {}, PageSpec {}}));
+      const auto changed = Document::Open(manual, canceller);
+      Check(changed && (*changed)->Stats().mCounted == 1 && (*changed)->PageCount() == 2, "rewritten: counted again, 2 pages");
+    });
+
+    Scenario("M8b: removing panels while their watches wait, and while files change (DOC-6, DOC-11)", [&] {
+      const auto folder = root / L"Busy";
+      fs::create_directories(folder);
+      WriteBytes(folder / L"one.pdf", pdfOf(2, 0));
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < 20; ++i) {
+        DocumentSource source {*gpu, {.mPath = folder, .mName = L"Busy", .mPanelID = 26, .mView = {0, 256}}, [] {}};
+        WriteBytes(folder / std::format(L"page{}.pdf", i), pdfOf(1, static_cast<std::size_t>(i)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 * (i % 4)));
+      }
+      const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      Check(ms < 10'000, std::format("20 made and removed, mid-change, in {:.0f} ms: no crash, no wait", ms));
     });
   }
 
