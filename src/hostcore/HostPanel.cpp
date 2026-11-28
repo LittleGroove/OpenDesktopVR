@@ -91,6 +91,30 @@ Render::PageView PageViewFor(const PanelDefinition& definition) noexcept {
   return {definition.mPage, Documents::PageWidthFor(definition.mWidthMeters)};
 }
 
+bool TakeDocumentStatus(PanelDefinition& definition, const Documents::DocumentStatus& status, uint32_t& seenLayout) {
+  if (definition.mKind != PanelKind::Document || status.mState != Documents::DocumentState::Ready) {
+    return false;
+  }
+  bool changed = false;
+  // Opened or reloaded: the source kept the page's identity, so its number
+  // is the one to show (a page turned meanwhile may be lost: ADR-048)
+  if (status.mLayout != seenLayout) {
+    seenLayout = status.mLayout;
+    if (definition.mPage != status.mPage) {
+      definition.mPage = status.mPage;
+      changed = true;
+    }
+  }
+  // Its identity, for saving: only once it's the definition's page, never
+  // a pair that doesn't match
+  if (status.mPage == definition.mPage && (definition.mPageFile != status.mFile || definition.mFilePage != status.mFilePage)) {
+    definition.mPageFile = status.mFile;
+    definition.mFilePage = status.mFilePage;
+    changed = true;
+  }
+  return changed;
+}
+
 PanelSize PanelSizeFor(const PanelDefinition& definition, uint32_t contentWidth, uint32_t contentHeight) noexcept {
   if (contentWidth == 0 || contentHeight == 0) {
     return {};

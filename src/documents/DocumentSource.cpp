@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Robert McGough
 
+#include <OpenDesktopVR/DirectoryWatch.hpp>
 #include <OpenDesktopVR/Document.hpp>
 #include <OpenDesktopVR/DocumentSource.hpp>
 #include <OpenDesktopVR/Log.hpp>
@@ -9,8 +10,8 @@
 #include <OpenDesktopVR/ThreadUtil.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <expected>
 #include <format>
 #include <map>
@@ -18,6 +19,10 @@
 #include <optional>
 
 namespace OpenDesktopVR::Documents {
+
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -29,6 +34,29 @@ D2D1_COLOR_F Rgb(uint32_t rgb) {
 // The pages drawn ahead, in this order, after the one in view
 constexpr int Ahead[] {1, 2, -1, 3};
 
+// ADR-048: a reload starts this long after the first change it covers
+// (DOC-4); a reload that fails is tried again this often, and reported after
+// this long (DOC-5)
+constexpr auto ReloadDelay = 250ms;
+constexpr auto QuickRetry = 100ms;
+constexpr auto ReportAfter = 5s;
+// Reloads after the first are logged at most this often
+constexpr auto ReloadLogEvery = 60s;
+
+// Each open or reload's layout number, unique in the process: a source made
+// again for the same panel (a profile switched back to) never repeats one
+// the host has seen, so a page it moved is always taken (DOC-1)
+std::atomic<uint32_t> gLayouts {0};
+
+std::string FilesText(const Document& document) {
+  const auto& stats = document.Stats();
+  if (document.IsFolder()) {
+    return std::format(", {} file{} ({} counted, {} remembered)", document.Files().size(), document.Files().size() == 1 ? "" : "s",
+      stats.mCounted, stats.mRemembered);
+  }
+  return stats.mRemembered > 0 ? ", its count remembered" : "";
+}
+
 }// namespace
 
 struct DocumentSource::Shared {
@@ -36,9 +64,11 @@ struct DocumentSource::Shared {
   }
 
   std::mutex mMutex;
-  std::condition_variable_any mWake;
+  // Wakes the document's thread (auto-reset): a new view, the panel coming
+  // into use, a retry, the end
+  winrt::handle mWake {CreateEventW(nullptr, FALSE, FALSE, nullptr)};
   Canceller mCanceller;
-  // Asked for (render thread)
+  // Asked for (render thread); the page may be moved by a reload (DOC-1)
   Render::PageView mView;
   bool mActive {true};
   bool mReload {false};
@@ -49,10 +79,15 @@ struct DocumentSource::Shared {
   std::map<uint32_t, std::string> mPageProblems;// pages that can't be drawn, and why (DOC-3)
   uint64_t mVersion {0};// a change the render thread should see
   // For the stats line
+  uint32_t mReloads {0};
   uint64_t mDrawn {0};
   uint64_t mDrawnAhead {0};
   double mDrawMsTotal {0};
   double mDrawMsMax {0};
+
+  void Wake() noexcept {
+    SetEvent(mWake.get());
+  }
 };
 
 DocumentSource::DocumentSource(Render::GpuDevice& gpu, DocumentSourceOptions options, Render::MarkDirty markDirty)
@@ -73,6 +108,7 @@ DocumentSource::~DocumentSource() {
   // Whatever the thread waits on stops now; the jthread then joins it
   mShared->mCanceller.Cancel();
   mWorker.request_stop();
+  mShared->Wake();
   if (mOptions.mBoard) {
     mOptions.mBoard->Remove(mOptions.mPanelID);
   }
@@ -86,45 +122,89 @@ void DocumentSource::Work(std::stop_token stop) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     auto& shared = *mShared;
     const auto name = StringUtil::Narrow(mOptions.mName);
-    // Released here, on this thread, whatever ends the loop (DOC-7)
+    // Both released here, on this thread, whatever ends the loop: the
+    // document (DOC-7), and the watch after its read is drained (DOC-6)
+    std::unique_ptr<DirectoryWatch> watch;
     std::unique_ptr<Document> document;
+    bool watchIsFolder = false;
+    bool watchProblemLogged = false;
     // A page too large to keep ahead: drawing ahead stops until the view
     // changes, rather than drawing it again and again
     std::optional<Render::PageView> noRoomFor;
+    // A change seen: reload then (DOC-4). A reload failing: since when
+    std::optional<Clock::time_point> reloadAt;
+    std::optional<Clock::time_point> failingSince;
+    // The page in view's identity (DOC-1), from the saved one at first
+    std::optional<PageKey> anchor;
+    if (!mOptions.mStartKey.mFile.empty()) {
+      anchor = mOptions.mStartKey;
+    }
+    uint32_t layout = 0;// this source's latest
+    Clock::time_point lastReloadLog {};
+    uint32_t reloadsNotLogged = 0;
     const auto publish = [&](const DocumentStatus& status) {
       if (mOptions.mBoard) {
         mOptions.mBoard->Set(mOptions.mPanelID, status);
       }
       mMarkDirty();
     };
+    // DOC-5: a file's own folder, counting only its changes; a folder itself
+    const auto startWatch = [&](bool folder) {
+      const auto& path = mOptions.mPath;
+      const auto where = folder ? path : path.parent_path();
+      auto started = folder ? DirectoryWatch::Start(where) : DirectoryWatch::Start(where, path.filename().wstring());
+      if (started) {
+        watch = std::move(*started);
+        return;
+      }
+      // Missing: tried again at the next open. Can't be watched (some
+      // network drives): said once, and no crash
+      std::error_code error;
+      if (!watchProblemLogged && fs::exists(where, error)) {
+        watchProblemLogged = true;
+        Log::Info("Documents: changes to '{}' can't be seen ({}); it stays as it was opened", name, started.error());
+      }
+    };
     while (!stop.stop_requested()) {
+      if (watch) {
+        switch (watch->Take()) {
+          case DirectoryWatch::Result::Changed:
+            if (!reloadAt) {
+              reloadAt = Clock::now() + ReloadDelay;
+            }
+            break;
+          case DirectoryWatch::Result::Broken:
+            // Its folder went: the reload says why, and a new watch is
+            // started once it's back
+            watch.reset();
+            if (!reloadAt) {
+              reloadAt = Clock::now();
+            }
+            break;
+          case DirectoryWatch::Result::Nothing:
+            break;
+        }
+      }
       // Open it, or open it again
       bool open = false;
+      Render::PageView view;
+      DocumentStatus before;
       {
         std::unique_lock lock(shared.mMutex);
-        open = shared.mReload || (!document && shared.mStatus.mState == DocumentState::Loading);
+        open = shared.mReload || (reloadAt && Clock::now() >= *reloadAt)
+          || (!document && !reloadAt && shared.mStatus.mState == DocumentState::Loading);
         shared.mReload = false;
+        view = shared.mView;
+        before = shared.mStatus;
       }
       if (open) {
-        document.reset();// outside the lock: letting a PDF go may take a while
-        // A retry after a failure changes nothing that shows unless its
-        // result differs: no "Opening..." on the panel every few seconds,
-        // no repaint of the settings window, no line in the log
-        DocumentStatus before;
-        {
-          std::unique_lock lock(shared.mMutex);
-          before = shared.mStatus;
-          if (before.mState != DocumentState::Failed) {
-            shared.mStatus = {};
-            ++shared.mVersion;
-          }
-          shared.mCache.Clear();
-          shared.mPageProblems.clear();
+        reloadAt.reset();
+        const bool reload = document != nullptr;
+        if (document) {
+          // Its identity now, as the user may have turned pages
+          anchor = document->KeyOf(ClampPage(view.mPage, document->PageCount()));
         }
-        if (before.mState != DocumentState::Failed) {
-          publish({});
-        }
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = Clock::now();
         std::expected<std::unique_ptr<Document>, Problem> opened = std::unexpected(Problem {"Couldn't open it", true});
         try {
           opened = Document::Open(mOptions.mPath, shared.mCanceller);
@@ -136,28 +216,99 @@ void DocumentSource::Work(std::stop_token stop) {
           }
           Log::Warning("Documents: opening '{}' failed: {}", name, ThreadUtil::DescribeCurrentException());
         }
-        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        std::error_code error;
+        const bool folder = opened ? (*opened)->IsFolder() : fs::is_directory(mOptions.mPath, error);
+        if (watch && watchIsFolder != folder) {
+          watch.reset();// a folder that was missing is back: watched as a folder now
+        }
+        if (!watch) {
+          startWatch(folder);
+          watchIsFolder = folder;
+        }
+        // ADR-048: a reload keeps what's shown and tries again quickly, as
+        // does a first open of a file in use; reported after about 5 s
+        // (DOC-5). Once reported, the 5 s retry tries once each time.
+        if (!opened && before.mState != DocumentState::Failed && (reload || opened.error().mInUse)) {
+          if (!failingSince) {
+            failingSince = start;
+          }
+          if (Clock::now() - *failingSince < ReportAfter) {
+            reloadAt = Clock::now() + QuickRetry;
+            continue;
+          }
+        }
+        failingSince.reset();
         DocumentStatus status;
+        std::unique_ptr<Document> old;
         {
           std::unique_lock lock(shared.mMutex);
           if (opened) {
-            document = std::move(*opened);
-            shared.mStatus = {DocumentState::Ready, document->PageCount(), {}};
+            auto& next = *opened;
+            // DOC-1: the same page, by its identity
+            const uint32_t page =
+              anchor && next->IsFolder() ? next->PageFor(*anchor) : ClampPage(shared.mView.mPage, next->PageCount());
+            // DOC-4: unchanged files' pages stay drawn, under their new
+            // numbers; the page in view stays up until it's drawn again
+            if (document) {
+              const auto& was = document->Files();
+              const auto& fresh = next->Files();
+              shared.mCache.Renumber([&](uint32_t p) -> std::optional<uint32_t> {
+                const auto& file = was[document->FileOf(p)];
+                const auto same = std::ranges::find_if(fresh, [&](const DocumentFile& f) { return f.SameAs(file); });
+                if (same == fresh.end() || p - file.mFirstPage >= same->mPageCount) {
+                  return std::nullopt;
+                }
+                return same->mFirstPage + (p - file.mFirstPage);
+              });
+            } else {
+              shared.mCache.Clear();
+            }
+            shared.mPageProblems.clear();
+            shared.mView.mPage = page;// the host follows, through the board
+            const auto key = next->KeyOf(page);
+            anchor = key;
+            layout = ++gLayouts;
+            shared.mStatus = {DocumentState::Ready, next->PageCount(), {}, page, key.mFile, key.mPage, layout};
+            shared.mReloads += reload ? 1 : 0;
             shared.mRetry = false;
+            old = std::move(document);
+            document = std::move(next);
           } else {
-            shared.mStatus = {DocumentState::Failed, 0, opened.error().mText};
+            shared.mStatus = {DocumentState::Failed, 0, opened.error().mText, 0, {}, 0, layout};
             shared.mRetry = opened.error().mRetry;
+            shared.mCache.Clear();
+            shared.mPageProblems.clear();
+            old = std::move(document);
           }
+          noRoomFor.reset();
           status = shared.mStatus;
           if (status != before) {
             ++shared.mVersion;
           }
         }
+        old.reset();// outside the lock: letting a PDF go may take a while
+        // A retry after a failure changes nothing that shows unless its
+        // result differs: no repaint of the settings window, no line in the
+        // log
         if (status == before) {
-          continue;// tried again, the same failure
+          continue;
         }
-        if (opened) {
-          Log::Info("Documents: '{}' opened: {} page{} ({:.0f} ms)", name, status.mPageCount, status.mPageCount == 1 ? "" : "s", ms);
+        if (opened && !reload) {
+          Log::Info("Documents: '{}' opened: {} page{}{} ({:.0f} ms)", name, status.mPageCount, status.mPageCount == 1 ? "" : "s",
+            FilesText(*document), ms);
+        } else if (opened) {
+          const auto now = Clock::now();
+          if (now - lastReloadLog >= ReloadLogEvery) {
+            Log::Info("Documents: '{}' changed: shown again, {} page{}, on page {}{} ({:.0f} ms){}", name, status.mPageCount,
+              status.mPageCount == 1 ? "" : "s", status.mPage + 1, FilesText(*document), ms,
+              reloadsNotLogged > 0 ? std::format("; {} more reload{} since the last line", reloadsNotLogged, reloadsNotLogged == 1 ? "" : "s")
+                                   : "");
+            lastReloadLog = now;
+            reloadsNotLogged = 0;
+          } else {
+            ++reloadsNotLogged;
+          }
         } else {
           Log::Info("Documents: '{}' can't be shown: {}{}", name, status.mProblem,
             shared.mRetry ? std::format("; tried again every {} s", RetrySeconds) : "");
@@ -169,13 +320,21 @@ void DocumentSource::Work(std::stop_token stop) {
       // What to draw: the page in view, then the ones around it
       std::optional<uint32_t> job;
       bool inView = false;
-      Render::PageView view;
+      std::optional<DocumentStatus> turned;// the page in view changed: its identity goes to the host
       {
         std::unique_lock lock(shared.mMutex);
         view = shared.mView;
         const auto count = shared.mStatus.mPageCount;
         if (document && count > 0) {
           const auto page = ClampPage(view.mPage, count);
+          if (shared.mStatus.mState == DocumentState::Ready && page != shared.mStatus.mPage) {
+            const auto key = document->KeyOf(page);
+            anchor = key;
+            shared.mStatus.mPage = page;
+            shared.mStatus.mFile = key.mFile;
+            shared.mStatus.mFilePage = key.mPage;
+            turned = shared.mStatus;
+          }
           const auto wanted = [&](uint32_t p) { return !shared.mCache.Has(p, view.mWidth) && !shared.mPageProblems.contains(p); };
           if (wanted(page)) {
             job = page;
@@ -190,15 +349,24 @@ void DocumentSource::Work(std::stop_token stop) {
             }
           }
         }
-        if (!job) {
-          // Until the view changes, the panel comes into use, or it's opened again
-          const bool active = shared.mActive;
-          shared.mWake.wait(lock, stop, [&] { return shared.mReload || shared.mView != view || shared.mActive != active; });
-          continue;
+      }
+      if (turned && mOptions.mBoard) {
+        mOptions.mBoard->Set(mOptions.mPanelID, *turned);
+      }
+      if (!job) {
+        // Until the view changes, the panel comes into use, a change comes
+        // in, a reload is due, or it ends
+        const HANDLE handles[] {shared.mWake.get(), watch ? watch->Event() : nullptr};
+        DWORD timeout = INFINITE;
+        if (reloadAt) {
+          const auto left = std::chrono::ceil<std::chrono::milliseconds>(*reloadAt - Clock::now()).count();
+          timeout = static_cast<DWORD>(std::clamp<int64_t>(left, 0, 60'000));
         }
+        WaitForMultipleObjects(watch ? 2 : 1, handles, FALSE, timeout);
+        continue;
       }
 
-      const auto start = std::chrono::steady_clock::now();
+      const auto start = Clock::now();
       std::expected<PageImage, std::string> drawn = std::unexpected(std::string {"This page can't be drawn"});
       try {
         drawn = document->Draw(*job, view.mWidth, shared.mCanceller);
@@ -210,7 +378,7 @@ void DocumentSource::Work(std::stop_token stop) {
         }
         Log::Warning("Documents: drawing page {} of '{}' failed: {}", *job + 1, name, ThreadUtil::DescribeCurrentException());
       }
-      const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
       bool show = false;
       {
         std::unique_lock lock(shared.mMutex);
@@ -238,6 +406,7 @@ void DocumentSource::Work(std::stop_token stop) {
       }
     }
     document.reset();
+    watch.reset();
   });
 }
 
@@ -252,7 +421,7 @@ void DocumentSource::SetPageView(const Render::PageView& view) {
     mShared->mView = view;
     ++mShared->mVersion;// Prepare looks again: the page may be ready already
   }
-  mShared->mWake.notify_all();
+  mShared->Wake();
   mMarkDirty();
 }
 
@@ -261,7 +430,7 @@ void DocumentSource::SetActive(bool active) {
     std::scoped_lock lock(mShared->mMutex);
     mShared->mActive = active;
   }
-  mShared->mWake.notify_all();
+  mShared->Wake();
 }
 
 void DocumentSource::Maintain(TimeUtil::TimePoint) {
@@ -279,7 +448,7 @@ void DocumentSource::Maintain(TimeUtil::TimePoint) {
     }
   }
   if (retry) {
-    mShared->mWake.notify_all();
+    mShared->Wake();
   }
 }
 
@@ -397,13 +566,20 @@ std::string DocumentSource::StatsText() const {
   if (s.mDrawn == 0) {
     return {};
   }
-  return std::format("pages drawn {} ({} ahead), {:.0f} ms average, {:.0f} ms at most; {} kept, {} MB", s.mDrawn, s.mDrawnAhead,
-    s.mDrawMsTotal / static_cast<double>(s.mDrawn), s.mDrawMsMax, s.mCache.Count(), s.mCache.Bytes() >> 20);
+  const auto reloads = s.mReloads;
+  return std::format("pages drawn {} ({} ahead), {:.0f} ms average, {:.0f} ms at most; {} kept, {} MB{}", s.mDrawn, s.mDrawnAhead,
+    s.mDrawMsTotal / static_cast<double>(s.mDrawn), s.mDrawMsMax, s.mCache.Count(), s.mCache.Bytes() >> 20,
+    reloads > 0 ? std::format("; reloaded {} time{}", reloads, reloads == 1 ? "" : "s") : "");
 }
 
 uint64_t DocumentSource::PagesDrawn() const {
   std::scoped_lock lock(mShared->mMutex);
   return mShared->mDrawn;
+}
+
+DocumentStatus DocumentSource::Status() const {
+  std::scoped_lock lock(mShared->mMutex);
+  return mShared->mStatus;
 }
 
 }// namespace OpenDesktopVR::Documents

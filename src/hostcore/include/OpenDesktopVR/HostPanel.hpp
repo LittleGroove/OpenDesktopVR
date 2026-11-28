@@ -7,6 +7,7 @@
 #pragma once
 
 #include <OpenDesktopVR/ContentSource.hpp>
+#include <OpenDesktopVR/DocumentStatus.hpp>
 #include <OpenDesktopVR/JsonUtil.hpp>
 #include <OpenDesktopVR/Keybinds.hpp>
 #include <OpenDesktopVR/PanelRing.hpp>
@@ -33,6 +34,10 @@ struct PanelDefinition {
   // page shown (from 0), saved so the place is kept
   std::wstring mDocumentPath;
   uint32_t mPage {0};
+  // A folder's page identity (M8b, DOC-1): the page's file and its page in
+  // it (from 0), so a file added or removed doesn't move the panel's place
+  std::wstring mPageFile;
+  uint32_t mFilePage {0};
   bool mEnabled {true};
   // LOCAL space: seated, origin at the head when the view was last recentered
   float mPosition[3] {0, 0, -0.6f};
@@ -140,6 +145,11 @@ std::wstring DocumentPanelName(const std::wstring& path);
 // The page a document panel shows, and the width it's drawn at (doc 08: from
 // its width in VR)
 Render::PageView PageViewFor(const PanelDefinition& definition) noexcept;
+// What a document panel's source reported, into its definition (M8b,
+// DOC-1): the page after an open or reload (its layout counter differs from
+// `seenLayout`, which takes it), and the page's identity for saving, once
+// the source shows the definition's page. True if the definition changed.
+bool TakeDocumentStatus(PanelDefinition& definition, const Documents::DocumentStatus& status, uint32_t& seenLayout);
 
 uint64_t NewPanelID() noexcept;
 

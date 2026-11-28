@@ -36,6 +36,9 @@ class TrayIcon {
     Updated,// an update by itself (UP-8): the General tab
   };
   void ShowNotice(Notice notice, std::wstring_view title, std::wstring_view text);
+  // Any thread: the document panels' sources reported something, and the
+  // panels take it on this thread (M8b, DOC-1). Only posts.
+  void PostDocumentsChanged() noexcept;
   // Runs the message loop until Exit; returns the exit code
   int Run();
 

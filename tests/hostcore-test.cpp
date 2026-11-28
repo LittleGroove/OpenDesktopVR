@@ -349,6 +349,51 @@ int main() {
     Check(!PanelConfig::ToJson(asWindow).contains("document"), "changed to a window: the document goes");
   });
 
+  Scenario("M8b: a folder's page identity is stored (DOC-1); the page a reload settles on is taken, once", [] {
+    auto panel = NewDocumentPanel(L"C:\\Flight\\Charts", 0);
+    panel.mPage = 6;
+    Check(!PanelConfig::ToJson(panel)["document"].contains("file"), "no identity yet: no \"file\"");
+    panel.mPageFile = L"Approach é.pdf";
+    panel.mFilePage = 1;
+    auto json = PanelConfig::ToJson(panel);
+    Check(json["document"]["file"] == "Approach \xC3\xA9.pdf" && json["document"]["filePage"] == 2 && json["document"]["page"] == 7,
+      "stored: the file's name (UTF-8) and its page counted from 1, beside the page");
+    const auto back = PanelConfig::FromJson(json);
+    Check(back && back->mPageFile == panel.mPageFile && back->mFilePage == 1 && back->mPage == 6, "read back the same");
+    json["document"]["filePage"] = 0;
+    Check(PanelConfig::FromJson(json)->mPageFile.empty(), "a file page of 0: no identity, the page alone");
+    json["document"]["filePage"] = 2;
+    json["document"]["file"] = std::string(5000, 'x');
+    Check(PanelConfig::FromJson(json)->mPageFile.empty(), "a name too long to be one: no identity");
+    json["document"]["file"] = 12;
+    Check(PanelConfig::FromJson(json).has_value() && PanelConfig::FromJson(json)->mPageFile.empty(), "not text: no identity, still read");
+    auto cleared = *back;
+    cleared.mPageFile.clear();
+    Check(!PanelConfig::ToJson(cleared)["document"].contains("filePage"), "an identity cleared goes from the file too");
+
+    // What the source reports goes into the definition (TakeDocumentStatus)
+    Documents::DocumentStatus status {Documents::DocumentState::Ready, 8, {}, 6, L"c.pdf", 1, 1};
+    uint32_t seen = 0;
+    auto definition = NewDocumentPanel(L"C:\\Flight\\Charts", 0);
+    definition.mPage = 6;
+    Check(TakeDocumentStatus(definition, status, seen) && definition.mPageFile == L"c.pdf" && definition.mFilePage == 1 && seen == 1,
+      "opened: the identity of the page it shows is taken, for saving");
+    Check(!TakeDocumentStatus(definition, status, seen), "the same again: nothing changes, nothing saved");
+    status = {Documents::DocumentState::Ready, 10, {}, 8, L"c.pdf", 1, 2};
+    Check(TakeDocumentStatus(definition, status, seen) && definition.mPage == 8 && seen == 2,
+      "reloaded, a file added before it: the page moves with its identity, to 9");
+    definition.mPage = 9;// the user turned a page; the source hasn't shown it yet
+    Check(!TakeDocumentStatus(definition, status, seen) && definition.mPage == 9 && definition.mPageFile == L"c.pdf",
+      "a page turned since: kept, and the old identity isn't saved with the new page");
+    status = {Documents::DocumentState::Ready, 10, {}, 9, L"d.pdf", 0, 2};
+    Check(TakeDocumentStatus(definition, status, seen) && definition.mPageFile == L"d.pdf" && definition.mFilePage == 0,
+      "once it shows page 10: its identity, d.pdf's first page");
+    status = {Documents::DocumentState::Failed, 0, "Can't find it", 0, {}, 0, 3};
+    Check(!TakeDocumentStatus(definition, status, seen) && definition.mPage == 9, "a failure moves nothing");
+    auto window = WindowPanel();
+    Check(!TakeDocumentStatus(window, {Documents::DocumentState::Ready, 3, {}, 2, {}, 2, 1}, seen), "a window panel takes nothing");
+  });
+
   Scenario("Keybinds are stored with the panel and in the global section (UI-2, UI-3)", [] {
     auto panel = WindowPanel();
     const auto f13 = Keybinds::Binding::From({Keybinds::Button {Keybinds::DeviceKind::Keyboard, {}, VK_F13}});

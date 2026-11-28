@@ -46,6 +46,7 @@
 #include <array>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -118,6 +119,10 @@ class PanelManager {
     mDocuments = std::move(board);
   }
   std::optional<Documents::DocumentStatus> DocumentStatusOf(uint64_t panelID) const;
+  // UI thread, after the board changed: each document panel takes the page
+  // its source settled on after an open or reload, and the page's identity
+  // for saving (M8b, DOC-1). Saved only if something changed.
+  void SyncDocumentPages();
 
   // The global keybinds (Keybinds::GlobalActions)
   const Keybinds::Slots& GlobalKeybinds(Keybinds::ActionKind kind) const noexcept;
@@ -237,6 +242,7 @@ class PanelManager {
   Visibility::Hidden mHidden;
   std::array<Keybinds::Slots, Keybinds::GlobalActions.size()> mGlobalKeybinds {};
   std::shared_ptr<const Documents::StatusBoard> mDocuments;
+  std::map<uint64_t, uint32_t> mSeenLayouts;// per document panel: its source's opens and reloads taken
   HandSettings mHands;
   KeyboardSettings mKeyboard;
   QuickMenuSettings mQuickMenu;

@@ -17,6 +17,7 @@ namespace OpenDesktopVR::Host {
 namespace {
 
 constexpr UINT TrayMessage = WM_APP + 1;
+constexpr UINT DocumentsMessage = WM_APP + 2;// PostDocumentsChanged, from a document's thread
 constexpr UINT_PTR QuitTimer = 1;
 constexpr UINT_PTR ListingTimer = 2;// polls the worker listing windows for the menu
 constexpr UINT_PTR GameTimer = 3;// the attached game, for per-game profiles (ADR-038)
@@ -109,6 +110,13 @@ void TrayIcon::ShowNotice(Notice notice, std::wstring_view title, std::wstring_v
 
 void TrayIcon::QuitAfter(double seconds) {
   SetTimer(mWindow, QuitTimer, static_cast<UINT>(seconds * 1000), nullptr);
+}
+
+void TrayIcon::PostDocumentsChanged() noexcept {
+  // mWindow is made in the constructor, before anything can call this
+  if (mWindow) {
+    PostMessageW(mWindow, DocumentsMessage, 0, 0);
+  }
 }
 
 int TrayIcon::Run() {
@@ -219,6 +227,9 @@ LRESULT TrayIcon::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
     return 0;
   }
   switch (message) {
+    case DocumentsMessage:
+      mPanels.SyncDocumentPages();
+      return 0;
     case TrayMessage:
       if (LOWORD(lParam) == WM_LBUTTONUP) {
         mSettings.Show();

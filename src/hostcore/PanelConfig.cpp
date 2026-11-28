@@ -16,6 +16,8 @@ namespace {
 
 // A document's path, as stored (UTF-8): Windows' longest, with room
 constexpr std::size_t MaxDocumentPathBytes = 4 * 32767;
+// A file's name in a folder (UTF-8): 255 characters at most, with room
+constexpr std::size_t MaxDocumentFileBytes = 4 * 260;
 
 std::optional<uint64_t> ParseID(const std::string& text) {
   if (text.empty() || text.size() > 16) {
@@ -93,7 +95,9 @@ std::optional<PanelDefinition> FromJson(const Json& json) noexcept {
       panel.mKind = PanelKind::TestPattern;
       panel.mAnimated = JsonUtil::GetOr<bool>(json, "animated", true);
     } else if (kind == "document") {
-      // {"path": "...", "page": 1}: the page counted from 1, as people do
+      // {"path": "...", "page": 1}: the page counted from 1, as people do.
+      // A folder's also {"file": "...", "filePage": 1}: the page's identity
+      // (M8b, DOC-1), used first
       panel.mKind = PanelKind::Document;
       const auto document = JsonUtil::GetOr<Json>(json, "document", Json {});
       const auto path = JsonUtil::GetOr<std::string>(document, "path", "");
@@ -103,6 +107,12 @@ std::optional<PanelDefinition> FromJson(const Json& json) noexcept {
       panel.mDocumentPath = StringUtil::Widen(path);
       const auto page = JsonUtil::GetOr<double>(document, "page", 1);
       panel.mPage = std::isfinite(page) && page >= 1 && page <= UINT32_MAX ? static_cast<uint32_t>(page) - 1 : 0;
+      const auto file = JsonUtil::GetOr<std::string>(document, "file", "");
+      const auto filePage = JsonUtil::GetOr<double>(document, "filePage", 1);
+      if (!file.empty() && file.size() <= MaxDocumentFileBytes && std::isfinite(filePage) && filePage >= 1 && filePage <= UINT32_MAX) {
+        panel.mPageFile = StringUtil::Widen(file);
+        panel.mFilePage = static_cast<uint32_t>(filePage) - 1;
+      }
     } else {
       return std::nullopt;// a kind this version doesn't have: skipped, kept on disk
     }
@@ -189,6 +199,13 @@ Json ToJson(const PanelDefinition& panel) {
     }
     document["path"] = StringUtil::Narrow(panel.mDocumentPath);
     document["page"] = static_cast<uint64_t>(panel.mPage) + 1;
+    if (panel.mPageFile.empty()) {
+      document.erase("file");
+      document.erase("filePage");
+    } else {
+      document["file"] = StringUtil::Narrow(panel.mPageFile);
+      document["filePage"] = static_cast<uint64_t>(panel.mFilePage) + 1;
+    }
     json.erase("animated");
     json.erase("window");
   } else {

@@ -4,8 +4,10 @@
 // What each document panel's source knows (M8a): its page count once read,
 // and why it can't show, if it can't. Written by the sources' threads, read
 // by the UI thread (the settings window, the quick menu, page keybinds).
-// The page a panel shows is in its definition, not here: that's the one
-// the user chose, and it's saved.
+// The page a panel shows is in its definition: the one the user chose, and
+// it's saved. After a reload the source may have moved it, to keep the same
+// page in a changed document (M8b, DOC-1): the definition takes it from
+// here then, and the page's file and place in it always, for saving.
 #pragma once
 
 #include <cstdint>
@@ -23,6 +25,14 @@ struct DocumentStatus {
   DocumentState mState {DocumentState::Loading};
   uint32_t mPageCount {0};// 0 until read
   std::string mProblem;// why it failed, in the user's words
+  // Once ready: the page shown (from 0), and its identity (DOC-1): its
+  // file's name in the folder (empty for a single file) and its page in it
+  uint32_t mPage {0};
+  std::wstring mFile;
+  uint32_t mFilePage {0};
+  // A new number at each open or reload, unique in the process: a change
+  // means the pages may have moved
+  uint32_t mLayout {0};
   bool operator==(const DocumentStatus&) const = default;
 };
 

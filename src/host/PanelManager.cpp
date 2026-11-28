@@ -441,6 +441,25 @@ std::optional<Documents::DocumentStatus> PanelManager::DocumentStatusOf(uint64_t
   return mDocuments ? mDocuments->Get(panelID) : std::nullopt;
 }
 
+void PanelManager::SyncDocumentPages() {
+  if (!mDocuments) {
+    return;
+  }
+  auto next = mPanels;
+  bool changed = false;
+  for (auto& panel: next) {
+    if (panel.mKind != PanelKind::Document) {
+      continue;
+    }
+    if (const auto status = mDocuments->Get(panel.mID)) {
+      changed |= TakeDocumentStatus(panel, *status, mSeenLayouts[panel.mID]);
+    }
+  }
+  if (changed) {
+    Edit([&](std::vector<PanelDefinition>& panels) { panels = std::move(next); }, false);
+  }
+}
+
 std::optional<uint32_t> PanelManager::StepPage(uint64_t panelID, int step) {
   auto panel = Find(panelID);
   if (!panel || panel->mKind != PanelKind::Document) {
