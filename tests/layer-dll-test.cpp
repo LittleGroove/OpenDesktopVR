@@ -8,7 +8,9 @@
 // unsupported graphics API, the disable variable, the game's D3D11 state
 // (XR-20), and what the layer logs about the chain and depth (M6c).
 //
-// The layer's data folder (settings, its log) is a private temporary one.
+// The layer's data folder (settings, its log) is a private temporary one,
+// and its instance name a private one, so a real host on the same PC isn't
+// seen.
 //
 // Usage: layer-dll-test <layer DLL>
 
@@ -58,6 +60,8 @@ int main(int argc, char** argv) {
   // Never the user's own settings or logs
   TempFolder dataFolder;
   _putenv_s("OPENDESKTOPVR_DATA_FOLDER", StringUtil::Narrow(dataFolder.Path()).c_str());
+  // Nor a real host running on this PC: its panels would join ours
+  _putenv_s("OPENDESKTOPVR_INSTANCE", std::format("layer-dll-{}", GetCurrentProcessId()).c_str());
 
   Layer layer;
   layer.mModule = LoadLibraryA(argv[1]);
