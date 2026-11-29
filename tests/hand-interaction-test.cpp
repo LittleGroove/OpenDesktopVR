@@ -820,6 +820,47 @@ int main() {
     Check(sim.mRecorder.mTouches == 1, std::format("then one click (got {})", sim.mRecorder.mTouches));
   });
 
+  // M8d (ADR-050): the scroll's movement both ways, for documents' pan
+  Scenario("Two fingers dragged diagonally: their movement both ways, the content following; the wheel unchanged", [] {
+    Simulation sim;
+    // 6cm right and 4cm down on a 30 x 20cm panel: 0.2 of its width, 0.2 of
+    // its height
+    sim.Hold(Pose::TwoFingers, PokeBasis, OnA(-0.03f, 0.02f, 0.05f), 0.3);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(-0.03f, 0.02f, 0.05f), OnA(-0.03f, 0.02f, -0.005f), 0.2);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(-0.03f, 0.02f, -0.005f), OnA(0.03f, -0.02f, -0.005f), 0.5);
+    sim.Hold(Pose::TwoFingers, PokeBasis, OnA(0.03f, -0.02f, -0.005f), 0.2);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(0.03f, -0.02f, -0.005f), OnA(0.03f, -0.02f, 0.05f), 0.2);
+    float u = 0;
+    float v = 0;
+    bool twoFingers = false;
+    for (const auto& update: sim.mRecorder.mUpdates) {
+      u += update.mScrollU;
+      v += update.mScrollV;
+      twoFingers |= update.mTwoFingers;
+    }
+    Check(u > 0.17f && u < 0.21f, std::format("moved right {:.3f} of the width (0.2, less the 4mm start)", u));
+    Check(v > 0.17f && v < 0.21f, std::format("moved down {:.3f} of the height (0.2)", v));
+    Check(sim.mRecorder.mWheelTotal == 360, std::format("the vertical wheel as before: 3 notches for 4cm (got {})", sim.mRecorder.mWheelTotal));
+    Check(twoFingers && sim.mRecorder.mTouches == 0, "marked as two fingers, and no click");
+  });
+
+  Scenario("Two fingers dragged sideways: movement across only, and no wheel", [] {
+    Simulation sim;
+    sim.Hold(Pose::TwoFingers, PokeBasis, OnA(0.03f, 0, 0.05f), 0.3);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(0.03f, 0, 0.05f), OnA(0.03f, 0, -0.005f), 0.2);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(0.03f, 0, -0.005f), OnA(-0.03f, 0, -0.005f), 0.5);
+    sim.Hold(Pose::TwoFingers, PokeBasis, OnA(-0.03f, 0, -0.005f), 0.2);
+    sim.Move(Pose::TwoFingers, PokeBasis, OnA(-0.03f, 0, -0.005f), OnA(-0.03f, 0, 0.05f), 0.2);
+    float u = 0;
+    float v = 0;
+    for (const auto& update: sim.mRecorder.mUpdates) {
+      u += update.mScrollU;
+      v += update.mScrollV;
+    }
+    Check(u < -0.17f && u > -0.21f && std::abs(v) < 0.01f, std::format("moved left {:.3f} of the width, {:.3f} up or down", -u, v));
+    Check(sim.mRecorder.mWheelTotal == 0, std::format("no wheel for a sideways drag (got {})", sim.mRecorder.mWheelTotal));
+  });
+
   Scenario("A flat hand doesn't scroll", [] {
     Simulation sim;
     sim.Move(Pose::Flat, PokeBasis, OnA(0, 0.04f, 0.05f), OnA(0, 0.04f, -0.01f), 0.3);

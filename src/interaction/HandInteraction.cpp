@@ -253,6 +253,8 @@ FrameResult Tracker::Update(
     hand.mIsHold = false;
     hand.mIsScrolling = false;
     hand.mPendingWheel = 0;
+    hand.mIsPanning = false;
+    hand.mPendingPan = {};
     auto& diag = result.mDiagnostics[i];
     diag.mPhase = hand.mPhase;
     diag.mIsDragging = false;
@@ -306,6 +308,9 @@ FrameResult Tracker::Update(
       .mState = (touching && !scrolling) ? TouchState::Touching
                                          : TouchState::Hovering,
       .mWheel = std::exchange(hand.mPendingWheel, 0),
+      .mScrollU = std::exchange(hand.mPendingPan.x, 0.0f),
+      .mScrollV = std::exchange(hand.mPendingPan.y, 0.0f),
+      .mTwoFingers = touching && hand.mTouchGesture == Gesture::Scroll,
     };
     // Never send a position that isn't a
     // number (the app can't read it, which could leave a click held down);
@@ -319,6 +324,7 @@ FrameResult Tracker::Update(
   }
   for (auto& hand: mHands) {
     hand.mPendingWheel = 0;
+    hand.mPendingPan = {};
   }
   EmitCursor(result, desired, active);
 
@@ -384,15 +390,18 @@ void Tracker::EmitCursor(
     mLastSent && mLastSent->mState == desired->mState
     && std::abs(mLastSent->mU - desired->mU) < 0.0005f
     && std::abs(mLastSent->mV - desired->mV) < 0.0005f
-    && desired->mWheel == 0) {
+    && mLastSent->mTwoFingers == desired->mTwoFingers
+    && desired->mWheel == 0 && desired->mScrollU == 0 && desired->mScrollV == 0) {
     return;
   }
 
   result.mCursorUpdates.Push(*desired);
   mLastSent = desired;
   mLastSentHand = desiredHand;
-  // Wheel movement is sent once
+  // Wheel and scroll movement are sent once
   mLastSent->mWheel = 0;
+  mLastSent->mScrollU = 0;
+  mLastSent->mScrollV = 0;
 }
 
 void Tracker::UpdateHand(
@@ -427,6 +436,8 @@ void Tracker::UpdateHand(
     hand.mContactPointFor = Gesture::None;
     hand.mIsScrolling = false;
     hand.mPendingWheel = 0;
+    hand.mIsPanning = false;
+    hand.mPendingPan = {};
     hand.mCursorFilter.Reset();
     hand.mTouchFilter.Reset();
     hand.mDepthFilter.Reset();
@@ -755,6 +766,17 @@ void Tracker::UpdateHand(
           && std::abs(hand.mScrollTravel) >= s.mScrollStartDistance) {
           hand.mIsScrolling = true;
         }
+        // Both ways (ADR-050), from the same start distance, measured in
+        // any direction; the vertical wheel above is unchanged
+        const Vector2 uv {best->mTouch.mU, best->mTouch.mV};
+        const Vector2 panMoved = pullingBack ? Vector2 {} : uv - hand.mPanUV;
+        hand.mPanUV = uv;
+        hand.mPanTravel += Vector2 {panMoved.x * best->mPanel->mSize.x, panMoved.y * best->mPanel->mSize.y}.Length();
+        if (hand.mIsPanning) {
+          hand.mPendingPan += panMoved;
+        } else if (hand.mPanTravel >= s.mScrollStartDistance) {
+          hand.mIsPanning = true;
+        }
         if (hand.mIsScrolling) {
           const auto notches = static_cast<int32_t>(
             hand.mScrollTravel / s.mScrollDistancePerNotch);
@@ -879,6 +901,10 @@ void Tracker::UpdateHand(
           hand.mIsScrolling = false;
           hand.mScrollV = best->mTouch.mV;
           hand.mScrollTravel = 0;
+          hand.mIsPanning = false;
+          hand.mPanUV = {best->mTouch.mU, best->mTouch.mV};
+          hand.mPanTravel = 0;
+          hand.mPendingPan = {};
         }
         {
           // For the log: in the panel's directions
