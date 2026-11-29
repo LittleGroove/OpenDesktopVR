@@ -6,6 +6,8 @@
 
 # Ported from the prototype (expected: 111 / 94 / 157 checks, 0 failed)
 odvr_test(hand-interaction-test PORTED SOURCES hand-interaction-test.cpp DEPS odvr::interaction)
+# Pinch zoom on a page (M8d, ADR-050)
+odvr_test(pinch-zoom-test SOURCES pinch-zoom-test.cpp DEPS odvr::interaction)
 odvr_test(hand-typing-test PORTED SOURCES hand-typing-test.cpp DEPS odvr::interaction)
 odvr_test(keyboard-layout-test PORTED SOURCES keyboard-layout-test.cpp DEPS odvr::keyboard)
 odvr_test(hand-render-test PORTED NO_CTEST SOURCES hand-render-test.cpp DEPS odvr::handrender windowscodecs)

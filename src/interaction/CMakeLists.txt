@@ -10,6 +10,7 @@ odvr_module(
   SOURCES
   HandInteraction.cpp
   HandTyping.cpp
+  PinchZoom.cpp
   DEPS
   odvr::simplemath
 )
