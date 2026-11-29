@@ -56,21 +56,35 @@ class QuickMenuHands final : public PointerSink {
   std::atomic<uint64_t> mDropped {0};
 };
 
-// Sends the quick menu's pointer to the menu and every other panel's on
-// (the injector). By the update's panel ID, so leaving the menu for a
-// window still reaches the menu.
+// Sends the quick menu's pointer to the menu, document panels' to
+// `documents` (M8d, ADR-050), and every other panel's on (the injector). The
+// menu by the update's panel ID, so leaving the menu for a window still
+// reaches the menu. Pinches only come from documents.
 class PointerRouter final : public PointerSink {
  public:
-  PointerRouter(PointerSink& panels, PointerSink& menu, uint64_t menuID) : mPanels(panels), mMenu(menu), mMenuID(menuID) {
+  PointerRouter(PointerSink& panels, PointerSink& menu, uint64_t menuID, PointerSink* documents = nullptr)
+    : mPanels(panels), mMenu(menu), mMenuID(menuID), mDocuments(documents) {
   }
   void Pointer(const TouchPanel* panel, const HandInteraction::CursorUpdate& update) override {
-    (update.mPanelID == mMenuID ? mMenu : mPanels).Pointer(panel, update);
+    if (update.mPanelID == mMenuID) {
+      mMenu.Pointer(panel, update);
+    } else if (mDocuments && panel && panel->mDocument) {
+      mDocuments->Pointer(panel, update);
+    } else {
+      mPanels.Pointer(panel, update);
+    }
+  }
+  void Pinch(const TouchPanel* panel, const HandInteraction::PinchUpdate& update) override {
+    if (mDocuments) {
+      mDocuments->Pinch(panel, update);
+    }
   }
 
  private:
   PointerSink& mPanels;
   PointerSink& mMenu;
   uint64_t mMenuID;
+  PointerSink* mDocuments;
 };
 
 }// namespace OpenDesktopVR::Host

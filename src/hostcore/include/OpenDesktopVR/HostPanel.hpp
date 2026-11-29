@@ -38,6 +38,9 @@ struct PanelDefinition {
   // it (from 0), so a file added or removed doesn't move the panel's place
   std::wstring mPageFile;
   uint32_t mFilePage {0};
+  // Turning pages by hand (M8d, ADR-050): a tap at an edge, a flick
+  bool mPageEdgeTaps {true};
+  bool mPageFlicks {true};
   bool mEnabled {true};
   // LOCAL space: seated, origin at the head when the view was last recentered
   float mPosition[3] {0, 0, -0.6f};

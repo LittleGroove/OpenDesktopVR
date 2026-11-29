@@ -67,6 +67,7 @@
 #include <OpenDesktopVR/Log.hpp>
 #include <OpenDesktopVR/LogRing.hpp>
 #include <OpenDesktopVR/ProcessUtil.hpp>
+#include <OpenDesktopVR/DocumentHands.hpp>
 #include <OpenDesktopVR/QuickMenuHands.hpp>
 #include <OpenDesktopVR/QuickMenuSource.hpp>
 #include <OpenDesktopVR/Product.hpp>
@@ -325,11 +326,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const auto quickMenuModel = std::make_shared<Host::QuickMenuModel>();
     // What the document panels' sources know (page counts), for the UI (M8a)
     const auto documentStatus = std::make_shared<Documents::StatusBoard>();
+    // Documents' zoom and pan, from the hands to their sources (ADR-050)
+    const auto zoomBoard = std::make_shared<Documents::ZoomBoard>();
     // What each kind of panel shows
     const bool staticPanels = options.mStaticPanels;
     const bool resizingPanels = options.mResizingPanels;
     Host::RenderLoop renderer {loopOptions,
-      [staticPanels, resizingPanels, &appHelper, keyboardModel, quickMenuModel, documentStatus](
+      [staticPanels, resizingPanels, &appHelper, keyboardModel, quickMenuModel, documentStatus, zoomBoard](
         const Host::PanelDefinition& definition, Render::GpuDevice& gpu,
         Render::MarkDirty markDirty) -> std::unique_ptr<Render::ContentSource> {
         if (definition.mKind == Host::PanelKind::Keyboard) {
@@ -347,6 +350,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
               .mView = Host::PageViewFor(definition),
               .mStartKey = {definition.mPageFile, definition.mFilePage},
               .mBoard = documentStatus,
+              .mZoom = zoomBoard,
             },
             std::move(markDirty));
         }
@@ -418,9 +422,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     VirtualKeyboard::ClickSound click;
     Host::KeyboardService keyboard {injector, keyboardModel, [&click](float volume) { click.Play(volume); }};
     Host::InjectingSink injectingSink {injector, &keyboard};
-    // The quick menu's pointer goes to it (ADR-041), the rest to the injector
+    // The quick menu's pointer goes to it (ADR-041), documents' to their
+    // gestures (ADR-050), the rest to the injector
     Host::QuickMenuHands quickMenuHands {quickMenuModel};
-    Host::PointerRouter pointerRouter {injectingSink, quickMenuHands, Host::QuickMenuPanelID};
+    Host::DocumentHands documentHands {zoomBoard};
+    Host::PointerRouter pointerRouter {injectingSink, quickMenuHands, Host::QuickMenuPanelID, &documentHands};
     Host::HandService hands {
       renderer.Tracking(), [&renderer] { return renderer.TouchablePanels(); }, &pointerRouter, {}, &keyboard};
     const auto applyHands = [&] {
@@ -518,6 +524,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         mBoard.SetOnChange({});
       }
     } forgetDocumentStatus {*documentStatus};
+    // A hand turned a page (ADR-050): queued on the hand thread, turned here
+    tray.SetOnDocuments([&panels, &documentHands] {
+      while (const auto turn = documentHands.TakeTurn()) {
+        if (const auto page = panels.StepPage(turn->mPanelID, turn->mStep)) {
+          const auto panel = panels.Find(turn->mPanelID);
+          Log::Info("Hands: '{}' page {}", panel ? StringUtil::Narrow(panel->mName) : std::string {"?"}, *page + 1);
+        }
+      }
+    });
+    documentHands.SetNotify([&tray] { tray.PostDocumentsChanged(); });
+    struct ForgetDocumentHands {
+      Host::DocumentHands& mHands;
+      Host::TrayIcon& mTray;
+      ~ForgetDocumentHands() {
+        mHands.SetNotify({});
+        mTray.SetOnDocuments({});
+      }
+    } forgetDocumentHands {documentHands, tray};
     // What came in before
     panels.SyncDocumentPages();
     settings.PostInvalidate();

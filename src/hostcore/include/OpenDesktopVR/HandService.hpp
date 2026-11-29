@@ -25,6 +25,7 @@
 #include <OpenDesktopVR/ContentSource.hpp>
 #include <OpenDesktopVR/HandInteraction.hpp>
 #include <OpenDesktopVR/HandTyping.hpp>
+#include <OpenDesktopVR/PinchZoom.hpp>
 #include <OpenDesktopVR/SharedAbi.hpp>
 
 #include <chrono>
@@ -61,6 +62,11 @@ struct TouchPanel {
   bool mScroll {true};// two-finger scroll
   // The virtual keyboard: typed on, never pointed at (ADR-036)
   bool mKeyboard {false};
+  // A document (M8d, ADR-050): pinched to zoom, and its options for turning
+  // pages by hand
+  bool mDocument {false};
+  bool mEdgeTaps {true};
+  bool mFlicks {true};
   // Where input goes (window panels); nullopt for content that takes none
   std::optional<Render::InputTarget> mTarget;
   bool operator==(const TouchPanel& other) const noexcept;
@@ -87,6 +93,11 @@ class PointerSink {
   // `panel` is the touched or hovered panel's entry (nullptr if it has
   // gone); `update` is in its UV (0..1 from the top left)
   virtual void Pointer(const TouchPanel* panel, const HandInteraction::CursorUpdate& update) = 0;
+  // A pinch on a document panel (M8d, ADR-050); only documents use it
+  virtual void Pinch(const TouchPanel* panel, const HandInteraction::PinchUpdate& update) {
+    (void)panel;
+    (void)update;
+  }
 };
 
 // Where typing goes (the keyboard service). Called on the hand thread, in

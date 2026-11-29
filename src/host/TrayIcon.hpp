@@ -16,6 +16,7 @@
 
 #include <Windows.h>
 
+#include <functional>
 #include <string_view>
 #include <vector>
 
@@ -37,8 +38,11 @@ class TrayIcon {
   };
   void ShowNotice(Notice notice, std::wstring_view title, std::wstring_view text);
   // Any thread: the document panels' sources reported something, and the
-  // panels take it on this thread (M8b, DOC-1). Only posts.
+  // panels take it on this thread (M8b, DOC-1); or a hand turned a page
+  // (M8d). Only posts.
   void PostDocumentsChanged() noexcept;
+  // This thread: also run on that message (the hands' page turns)
+  void SetOnDocuments(std::function<void()> onDocuments);
   // Runs the message loop until Exit; returns the exit code
   int Run();
 
@@ -59,6 +63,7 @@ class TrayIcon {
   std::vector<uint64_t> mMenuPanels;
   std::vector<std::string> mMenuProfiles;
   HWND mWindow {nullptr};
+  std::function<void()> mOnDocuments;
   UINT mTaskbarCreated {0};
   bool mIconAdded {false};
   Notice mNotice {Notice::Administrator};// the last one shown
