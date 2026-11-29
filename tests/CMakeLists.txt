@@ -145,6 +145,8 @@ odvr_test(shared-abi-test SOURCES shared-abi-test.cpp DEPS odvr::xrshared)
 odvr_test(panels-test SOURCES panels-test.cpp DEPS odvr::panels)
 # The host's panel model: trims, facing, the settings format, ring growth (M3b)
 odvr_test(hostcore-test SOURCES hostcore-test.cpp DEPS odvr::hostcore)
+# Hands on document panels (M8d, ADR-050)
+odvr_test(document-gestures-test SOURCES document-gestures-test.cpp DEPS odvr::hostcore)
 # The host's hand thread (M4a): taps, scrolling, tracking gaps (XR-19)
 odvr_test(hand-service-test SOURCES hand-service-test.cpp DEPS odvr::hostcore)
 # Keybinds (M3c): when bindings fire, capture, back-off, the input thread

@@ -370,6 +370,18 @@ int main() {
     auto cleared = *back;
     cleared.mPageFile.clear();
     Check(!PanelConfig::ToJson(cleared)["document"].contains("filePage"), "an identity cleared goes from the file too");
+    // M8d (ADR-050): turning pages by hand, both on unless turned off
+    Check(back->mPageEdgeTaps && back->mPageFlicks && json["document"]["edgeTaps"] == true && json["document"]["flicks"] == true,
+      "edge taps and flicks: on, and stored");
+    auto noFlicks = *back;
+    noFlicks.mPageFlicks = false;
+    const auto stored = PanelConfig::ToJson(noFlicks);
+    const auto reread = PanelConfig::FromJson(stored);
+    Check(stored["document"]["flicks"] == false && reread && !reread->mPageFlicks && reread->mPageEdgeTaps, "flicks turned off: kept off");
+    auto older = stored;
+    older["document"].erase("edgeTaps");
+    older["document"].erase("flicks");
+    Check(PanelConfig::FromJson(older)->mPageEdgeTaps && PanelConfig::FromJson(older)->mPageFlicks, "an older file without them: both on");
 
     // What the source reports goes into the definition (TakeDocumentStatus)
     Documents::DocumentStatus status {Documents::DocumentState::Ready, 8, {}, 6, L"c.pdf", 1, 1};

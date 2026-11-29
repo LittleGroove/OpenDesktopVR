@@ -112,6 +112,10 @@ void TrayIcon::QuitAfter(double seconds) {
   SetTimer(mWindow, QuitTimer, static_cast<UINT>(seconds * 1000), nullptr);
 }
 
+void TrayIcon::SetOnDocuments(std::function<void()> onDocuments) {
+  mOnDocuments = std::move(onDocuments);
+}
+
 void TrayIcon::PostDocumentsChanged() noexcept {
   // mWindow is made in the constructor, before anything can call this
   if (mWindow) {
@@ -229,6 +233,9 @@ LRESULT TrayIcon::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case DocumentsMessage:
       mPanels.SyncDocumentPages();
+      if (mOnDocuments) {
+        mOnDocuments();
+      }
       return 0;
     case TrayMessage:
       if (LOWORD(lParam) == WM_LBUTTONUP) {

@@ -113,6 +113,9 @@ std::optional<PanelDefinition> FromJson(const Json& json) noexcept {
         panel.mPageFile = StringUtil::Widen(file);
         panel.mFilePage = static_cast<uint32_t>(filePage) - 1;
       }
+      // Turning pages by hand (M8d): both on unless turned off
+      panel.mPageEdgeTaps = JsonUtil::GetOr<bool>(document, "edgeTaps", true);
+      panel.mPageFlicks = JsonUtil::GetOr<bool>(document, "flicks", true);
     } else {
       return std::nullopt;// a kind this version doesn't have: skipped, kept on disk
     }
@@ -206,6 +209,8 @@ Json ToJson(const PanelDefinition& panel) {
       document["file"] = StringUtil::Narrow(panel.mPageFile);
       document["filePage"] = static_cast<uint64_t>(panel.mFilePage) + 1;
     }
+    document["edgeTaps"] = panel.mPageEdgeTaps;
+    document["flicks"] = panel.mPageFlicks;
     json.erase("animated");
     json.erase("window");
   } else {

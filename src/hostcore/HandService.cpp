@@ -34,6 +34,7 @@ bool TouchPanel::operator==(const TouchPanel& other) const noexcept {
   const auto& a = mGeometry;
   const auto& b = other.mGeometry;
   return mID == other.mID && mTouch == other.mTouch && mScroll == other.mScroll && mKeyboard == other.mKeyboard
+    && mDocument == other.mDocument && mEdgeTaps == other.mEdgeTaps && mFlicks == other.mFlicks
     && a.mPosition == b.mPosition
     && a.mOrientation == b.mOrientation && a.mSize == b.mSize && mName == other.mName && mTarget == other.mTarget;
 }
@@ -87,6 +88,9 @@ struct HandService::Impl {
   std::shared_ptr<const TouchPanels> mPanels;
   std::vector<HandInteraction::Panel> mGeometry;
   std::vector<const TouchPanel*> mGeometryEntries;
+  // Document panels, for pinch zoom (ADR-050)
+  std::vector<HandInteraction::Panel> mPages;
+  HandInteraction::PinchTracker mPinch;
   // The keyboard panel, while it shows (ADR-036)
   const TouchPanel* mKeyboard {nullptr};
   HandInteraction::TypingTracker mTyping;
@@ -151,6 +155,7 @@ struct HandService::Impl {
   void Process(const SharedAbi::TrackingSample& sample);
   void RefreshPanels();
   void Route(const FrameResult& result);
+  void RoutePinches(const HandInteraction::PinchUpdates& pinches);
   // Typing on the keyboard, if it shows; which hands are near it
   std::array<bool, 2> Type(const std::array<HandJoints, 2>& hands);
   void StopTyping();
@@ -321,6 +326,7 @@ void HandService::Impl::RefreshPanels() {
   mPanels = std::move(panels);
   mGeometry.clear();
   mGeometryEntries.clear();
+  mPages.clear();
   mKeyboard = nullptr;
   if (!mPanels) {
     return;
@@ -333,6 +339,9 @@ void HandService::Impl::RefreshPanels() {
     if (panel.mTouch || panel.mScroll) {
       mGeometry.push_back(panel.mGeometry);
       mGeometryEntries.push_back(&panel);
+    }
+    if (panel.mDocument) {
+      mPages.push_back(panel.mGeometry);
     }
   }
 }
@@ -440,13 +449,15 @@ void HandService::Impl::Process(const SharedAbi::TrackingSample& sample) {
 
   const auto result = mTracker.Update(mNow, hands, mSorted, mViewer);
   Route(result);
+  RoutePinches(mPinch.Update(hands, mPages, mViewer));
   LogTouches(result);
   mVisibility = mSettings.mShowWhilePointing ? result.mHandVisibility : std::array<float, 2> {};
   if (mKeyboard) {
     mVisibility = {1.0f, 1.0f};// both hands while the keyboard shows (K2)
   }
   mActive = mVisibility[0] > 0 || mVisibility[1] > 0 || mTypingActive
-    || std::any_of(result.mDiagnostics.begin(), result.mDiagnostics.end(), [](const auto& d) { return d.mPhase != Phase::Idle; });
+    || std::any_of(result.mDiagnostics.begin(), result.mDiagnostics.end(), [](const auto& d) { return d.mPhase != Phase::Idle; })
+    || mPinch.Pinching(HandInteraction::Hand::Left) || mPinch.Pinching(HandInteraction::Hand::Right);
   WriteState();
 }
 
@@ -491,6 +502,23 @@ void HandService::Impl::Route(const FrameResult& result) {
     if (mSink) {
       const auto* entry = Entry(update.mPanelID);
       ThreadUtil::CatchAll("pointer sink", [&] { mSink->Pointer(entry, update); });
+    }
+  }
+}
+
+void HandService::Impl::RoutePinches(const HandInteraction::PinchUpdates& pinches) {
+  for (const auto& update: pinches) {
+    if (update.mPhase == HandInteraction::PinchPhase::End && update.mCommitted) {
+      Log::Info("Pinch: {} hand zoomed '{}' to {:.2f}x of where it started", HandName(static_cast<std::size_t>(update.mHand)),
+        [&] {
+          const auto* entry = Entry(update.mPanelID);
+          return entry ? StringUtil::Narrow(entry->mName) : std::string {"?"};
+        }(),
+        update.mScale);
+    }
+    if (mSink) {
+      const auto* entry = Entry(update.mPanelID);
+      ThreadUtil::CatchAll("pointer sink", [&] { mSink->Pinch(entry, update); });
     }
   }
 }
@@ -573,6 +601,7 @@ void HandService::Impl::Reset(const char* why, bool gap) {
   const bool wasTouching = mTouches[0].mActive || mTouches[1].mActive;
   const auto result = mTracker.Reset();
   Route(result);
+  RoutePinches(mPinch.Reset());
   for (std::size_t h = 0; h < 2; ++h) {
     EndTouch(h, why);
   }

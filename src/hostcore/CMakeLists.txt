@@ -22,6 +22,8 @@ odvr_module(
   QuickMenuModel.cpp
   QuickMenuSource.cpp
   QuickMenuHands.cpp
+  DocumentGestures.cpp
+  DocumentHands.cpp
   ProfileLibrary.cpp
   GameFollower.cpp
   DEPS

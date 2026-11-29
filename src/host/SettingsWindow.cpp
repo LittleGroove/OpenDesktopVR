@@ -2240,6 +2240,16 @@ void SettingsWindow::DocumentSection(PanelDefinition& panel, bool& changed) {
   if (ImGui::Button("Use another folder...")) {
     AskForDocument(true, panel.mID);
   }
+  // Turning pages by hand (M8d, ADR-050)
+  ImGui::BeginDisabled(!panel.mTouch);
+  changed |= ImGui::Checkbox("Turn pages by tapping the edges", &panel.mPageEdgeTaps);
+  Help("Tap the left or right edge of the page with a pointing finger. An arrow shows when your fingertip is there.");
+  changed |= ImGui::Checkbox("Turn pages by flicking", &panel.mPageFlicks);
+  Help("Touch the page and flick your finger sideways: left for the next page, right for the one before, as on a "
+       "tablet. Not while zoomed in.");
+  ImGui::EndDisabled();
+  ImGui::TextDisabled("Pinch to zoom: thumb and index on the page, spread them apart to zoom in, close them to zoom out. "
+                      "Zoomed in, move the page with two fingers.");
 }
 
 void SettingsWindow::RunPendingDialog() {
