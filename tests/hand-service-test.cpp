@@ -92,9 +92,14 @@ struct FakeChannel final : TrackingChannel {
 struct RecordingSink final : PointerSink {
   std::mutex mMutex;
   std::vector<HandInteraction::CursorUpdate> mUpdates;
+  std::vector<HandInteraction::PinchUpdate> mPinches;// M8d
   void Pointer(const TouchPanel*, const HandInteraction::CursorUpdate& update) override {
     std::scoped_lock lock(mMutex);
     mUpdates.push_back(update);
+  }
+  void Pinch(const TouchPanel*, const HandInteraction::PinchUpdate& update) override {
+    std::scoped_lock lock(mMutex);
+    mPinches.push_back(update);
   }
   // How many times the touch started and ended
   std::pair<int, int> Presses() {
@@ -166,10 +171,21 @@ TouchPanel KeyboardPanelAt(float x, float z) {
   return keyboard;
 }
 
-std::shared_ptr<const TouchPanels> OnePanel() {
-  TouchPanel panel {.mID = PanelID, .mName = L"Test"};
+std::shared_ptr<const TouchPanels> OnePanel(bool document = false) {
+  TouchPanel panel {.mID = PanelID, .mName = L"Test", .mDocument = document};
   panel.mGeometry = {.mID = PanelID, .mPosition = {0, 0, PanelZ}, .mOrientation = Quaternion::Identity, .mSize = {0.4f, 0.3f}};
   return std::make_shared<const TouchPanels>(TouchPanels {panel});
+}
+
+// A right hand pinching on the panel: the thumb and index tips `spread`
+// apart, on its surface; the middle finger curled back (M8d)
+HandJoints PinchingHand(float spread) {
+  auto hand = MakeHand(Pose::Point, PokeBasis, {0, 0, PanelZ + 0.005f});
+  hand[Joint::ThumbTip].mPosition = {-spread / 2, 0, PanelZ + 0.005f};
+  hand[Joint::IndexTip].mPosition = {spread / 2, 0, PanelZ + 0.005f};
+  hand[Joint::MiddleTip].mPosition = {0, -0.02f, PanelZ + 0.06f};
+  hand.mIsTracked = true;
+  return hand;
 }
 
 // A right hand whose contact point (the index tip, or between two fingers)
@@ -446,6 +462,44 @@ int main() {
     scroll(feed);
     service.Stop();
     Check(sink.Wheel() == -natural, std::format("reversed: the same amount the other way ({})", sink.Wheel()));
+  });
+
+  Scenario("M8d: a pinch on a document panel reaches the sink, spreading four times; a window panel gets none (ADR-050)", [] {
+    for (const bool document: {true, false}) {
+      FakeChannel channel;
+      RecordingSink sink;
+      HandService service {channel, [document] { return OnePanel(document); }, &sink};
+      service.SetSettings({});
+      service.Start();
+      Feeder feed {channel, service};
+      feed.Path(0.2, [](float) { return PinchingHand(0.015f); });
+      feed.Path(0.3, [](float t) { return PinchingHand(Lerp(0.015f, 0.06f, t)); });
+      feed.Path(0.1, [](float) {
+        auto away = PinchingHand(0.06f);
+        away[Joint::IndexTip].mPosition.z += 0.06f;
+        return away;
+      });
+      service.Stop();
+      std::scoped_lock lock(sink.mMutex);
+      if (!document) {
+        Check(sink.mPinches.empty(), "a window panel: no pinch at all");
+        continue;
+      }
+      int begins = 0;
+      int ends = 0;
+      float scale = 0;
+      bool committed = false;
+      for (const auto& pinch: sink.mPinches) {
+        begins += pinch.mPhase == HandInteraction::PinchPhase::Begin;
+        ends += pinch.mPhase == HandInteraction::PinchPhase::End;
+        if (pinch.mPhase == HandInteraction::PinchPhase::Move) {
+          scale = pinch.mScale;
+          committed = committed || pinch.mCommitted;
+        }
+      }
+      Check(begins == 1 && ends == 1, std::format("a document panel: one pinch, begun and ended ({} and {})", begins, ends));
+      Check(committed && std::abs(scale - 4.0f) < 0.05f, std::format("spread from 1.5 to 6 cm: four times ({:.2f})", scale));
+    }
   });
 
   Scenario("A panel with touch and scroll off can't be touched", [] {
