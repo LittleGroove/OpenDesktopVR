@@ -44,6 +44,10 @@ constexpr auto Format = wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
 constexpr auto LiveWindow = 500ms;
 // Two: three or four did no better under a game-like GPU load (test round 7)
 constexpr int32_t PoolBuffers = 2;
+// ADR-049: a capture nobody sees is paused (its session closed) after this
+// long, so a quick hide and show, or clicking through the settings window's
+// panels, doesn't close and reopen it each time
+constexpr auto PauseAfter = 3s;
 
 bool HasProperty(const wchar_t* type, const wchar_t* property) noexcept {
   try {
@@ -82,6 +86,11 @@ struct WindowCaptureSource::State : std::enable_shared_from_this<State> {
   wgc::GraphicsCaptureItem::Closed_revoker mClosedRevoker;
   TimeUtil::TimePoint mNextAttempt {};
   std::wstring mStatus {L"starting"};
+  // ADR-049: paused while nobody sees it (the session closed; the window,
+  // the last frame and the helper's leases kept), and since when unseen
+  bool mPaused {false};
+  TimeUtil::TimePoint mUnseenSince {};
+  uint64_t mPauses {0};
   // The app helper's lease while capturing, if wanted (CT-3)
   bool mKeepUpdatingWanted {false};
   std::shared_ptr<void> mKeepUpdating;
@@ -160,15 +169,18 @@ struct WindowCaptureSource::State : std::enable_shared_from_this<State> {
     return true;
   }
 
-  // Asked for while capturing and wanted; let go otherwise
+  // Asked for while capturing (or paused: the helper stays loaded, so
+  // showing it again needs no new helper; ADR-049) and wanted; let go
+  // otherwise
   void UpdateKeepUpdating() {
-    const bool want = mKeepUpdatingWanted && mSession && mWindow && mOptions.mKeepUpdating;
+    const bool capturing = (mSession || mPaused) && mWindow;
+    const bool want = mKeepUpdatingWanted && capturing && mOptions.mKeepUpdating;
     if (want && !mKeepUpdating) {
       mKeepUpdating = mOptions.mKeepUpdating(mWindow);
     } else if (!want) {
       mKeepUpdating.reset();
     }
-    const bool input = mInputWanted && mSession && mWindow && mOptions.mInput;
+    const bool input = mInputWanted && capturing && mOptions.mInput;
     if (input && !mInput) {
       mInput = mOptions.mInput(mWindow);
     } else if (!input) {
@@ -194,10 +206,74 @@ struct WindowCaptureSource::State : std::enable_shared_from_this<State> {
     mPool = nullptr;
     mItem = nullptr;
     mWindow = nullptr;
+    mPaused = false;
     std::scoped_lock lock(mMutex);
     if (mPending) {
       mPending.Close();
       mPending = nullptr;
+    }
+  }
+
+  // ADR-049: Windows stops copying the window's frames for us. The window,
+  // the last frame (shown at once when it's seen again) and the helper's
+  // leases stay; a window closing meanwhile is still noticed (its item)
+  void Pause() noexcept {
+    mFrameRevoker.revoke();
+    try {
+      if (mSession) {
+        mSession.Close();
+      }
+      if (mPool) {
+        mPool.Close();
+      }
+    } catch (...) {
+    }
+    mSession = nullptr;
+    mPool = nullptr;
+    mPaused = true;
+    ++mPauses;
+    std::scoped_lock lock(mMutex);
+    if (mPending) {
+      mPending.Close();
+      mPending = nullptr;
+    }
+  }
+
+  // Seen again: the same window captured at once. False if it's gone (then
+  // it's looked for again, as at the start)
+  bool Resume() {
+    mPaused = false;
+    mClosedRevoker.revoke();
+    mItem = nullptr;
+    if (!mWindow || !IsWindow(mWindow) || !Start(mWindow)) {
+      Stop();
+      return false;
+    }
+    return true;
+  }
+
+  // Looks for the window (CP-6: about once a second while missing) and
+  // starts capturing it
+  void StartIfFound(TimeUtil::TimePoint now) {
+    mNextAttempt = now + RetryInterval;
+    const auto window = WindowMatch::FindWindow(mOptions.mRule);
+    if (!window) {
+      mStatus = L"Waiting for the window to open...";
+      return;
+    }
+    if (Start(window->mWindow)) {
+      mStatus = L"Capturing";
+      UpdateKeepUpdating();// HK-1: at capture start, never on first input
+      // Elevated windows are a top support topic (CMP-8); a 32-bit app
+      // can't take the 64-bit helper (ADR-015): log what we saw
+      const auto sameArchitecture = ProcessUtil::SameArchitecture(window->mProcessID);
+      Log::Info(
+        "Capture: started on '{}' (its process: {}, {})",
+        StringUtil::Narrow(window->mTitle),
+        ProcessUtil::ElevationName(ProcessUtil::ProcessElevation(window->mProcessID)),
+        !sameArchitecture ? "bitness unknown" : *sameArchitecture ? "64-bit" : "32-bit");
+    } else {
+      mStatus = L"The window isn't ready yet. Retrying...";// CP-7
     }
   }
 
@@ -507,7 +583,8 @@ struct WindowCaptureSource::State : std::enable_shared_from_this<State> {
 
 WindowCaptureSource::WindowCaptureSource(Render::GpuDevice& gpu, WindowCaptureOptions options, Render::MarkDirty markDirty)
   : mState(std::make_shared<State>(gpu, std::move(options), std::move(markDirty))) {
-  Maintain(TimeUtil::Now());
+  // Not started here: the render loop says first whether anyone sees it
+  // (ADR-049); seen, it starts at once (SetActive), or at the next Maintain
 }
 
 WindowCaptureSource::~WindowCaptureSource() {
@@ -595,7 +672,31 @@ uint64_t WindowCaptureSource::LateDraws() const noexcept {
 }
 
 void WindowCaptureSource::SetActive(bool active) {
-  mState->mActive = active;
+  auto& state = *mState;// render thread, like Maintain()
+  if (state.mActive.exchange(active) == active) {
+    return;
+  }
+  const auto now = TimeUtil::Now();
+  if (!active) {
+    state.mUnseenSince = now;// frames dropped from now (CP-5); paused in a few seconds
+    return;
+  }
+  // Seen: captured at once, not at the next once-a-second check (ADR-049)
+  ThreadUtil::CatchAll("capture resume", [&] {
+    if (state.mPaused) {
+      const auto start = std::chrono::steady_clock::now();
+      if (state.Resume()) {
+        state.mStatus = L"Capturing";
+        Log::Info("Capture: '{}' seen again: captured again ({:.0f} ms)", StringUtil::Narrow(state.mOptions.mName),
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        return;
+      }
+      Log::Info("Capture: '{}' seen again, but its window has gone; looking for it", StringUtil::Narrow(state.mOptions.mName));
+    }
+    if (!state.mSession) {
+      state.StartIfFound(now);
+    }
+  });
 }
 
 void WindowCaptureSource::SetCrop(const Render::Crop& crop) {
@@ -635,31 +736,23 @@ void WindowCaptureSource::Maintain(TimeUtil::TimePoint now) {
     state.mNextAttempt = now;
     state.mMarkDirty();
   }
+  if (!state.mActive) {
+    // ADR-049: nobody sees it. Paused after a few seconds; never started,
+    // nor looked for, until it's seen
+    if (state.mSession && now - state.mUnseenSince >= PauseAfter) {
+      state.Pause();
+      state.mStatus = L"Paused: not shown";
+      Log::Info("Capture: '{}' paused (not shown for {} s)", StringUtil::Narrow(state.mOptions.mName),
+        std::chrono::duration_cast<std::chrono::seconds>(PauseAfter).count());
+    } else if (!state.mSession && !state.mPaused) {
+      state.mStatus = L"Not shown: not captured";
+    }
+    return;
+  }
   if (state.mSession || now < state.mNextAttempt) {
     return;// found: no more checks (CP-6)
   }
-  state.mNextAttempt = now + RetryInterval;
-  ThreadUtil::CatchAll("capture start", [&] {
-    const auto window = WindowMatch::FindWindow(state.mOptions.mRule);
-    if (!window) {
-      state.mStatus = L"Waiting for the window to open...";
-      return;
-    }
-    if (state.Start(window->mWindow)) {
-      state.mStatus = L"Capturing";
-      state.UpdateKeepUpdating();// HK-1: at capture start, never on first input
-      // Elevated windows are a top support topic (CMP-8); a 32-bit app
-      // can't take the 64-bit helper (ADR-015): log what we saw
-      const auto sameArchitecture = ProcessUtil::SameArchitecture(window->mProcessID);
-      Log::Info(
-        "Capture: started on '{}' (its process: {}, {})",
-        StringUtil::Narrow(window->mTitle),
-        ProcessUtil::ElevationName(ProcessUtil::ProcessElevation(window->mProcessID)),
-        !sameArchitecture ? "bitness unknown" : *sameArchitecture ? "64-bit" : "32-bit");
-    } else {
-      state.mStatus = L"The window isn't ready yet. Retrying...";// CP-7
-    }
-  });
+  ThreadUtil::CatchAll("capture start", [&] { state.StartIfFound(now); });
 }
 
 std::wstring WindowCaptureSource::Describe() const {
@@ -676,6 +769,14 @@ uint64_t WindowCaptureSource::FramesCopied() const noexcept {
 
 bool WindowCaptureSource::IsCapturing() const noexcept {
   return mState->mSession != nullptr;
+}
+
+bool WindowCaptureSource::IsPaused() const noexcept {
+  return mState->mPaused;
+}
+
+uint64_t WindowCaptureSource::Pauses() const noexcept {
+  return mState->mPauses;
 }
 
 }// namespace OpenDesktopVR::Capture

@@ -116,6 +116,10 @@ class RenderLoop {
   void Recenter();
   // PN-12 (any thread): every panel's cap is clamped to this
   void SetGlobalMaxUpdatesPerSecond(double perSecond);
+  // The panel the settings window previews, or 0 (any thread). It's drawn
+  // and captured while previewed even when no game or mirror watches; the
+  // others only while a game or the mirror does (ADR-049)
+  void SetPreviewPanel(uint64_t panelID);
 
  private:
   struct Impl;

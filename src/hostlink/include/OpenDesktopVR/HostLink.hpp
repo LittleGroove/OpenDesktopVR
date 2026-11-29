@@ -44,6 +44,10 @@ struct ClientOptions {
   std::chrono::milliseconds mHostCheckInterval {250};
   // Claim the layer-status section (only layers do; tools just read)
   bool mWritesStatus {true};
+  // Tell the host someone watches every panel shown (the layer, the
+  // mirror). The settings window's preview doesn't: it names its one panel
+  // to the host directly, so the others aren't captured for it (ADR-049)
+  bool mCountsAsViewer {true};
 };
 
 struct ClientCounters {
