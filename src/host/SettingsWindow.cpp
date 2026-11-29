@@ -511,6 +511,9 @@ void SettingsWindow::Destroy() {
   mPreviewViews.clear();
   mLink.reset();
   mPreviewPanel = 0;
+  if (std::exchange(mToldPreview, 0) != 0) {
+    mRenderer.SetPreviewPanel(0);// closed: nothing captured for it
+  }
   mThumbnails.clear();
   if (mImGui) {
     ImGui::SetCurrentContext(mImGui);
@@ -954,6 +957,13 @@ void SettingsWindow::BuildUi() {
     PrivacyPopup();
   }
   ImGui::End();
+  // ADR-049: the panel previewed this frame is captured for this window;
+  // no other is, unless a game or the mirror sees it
+  const uint64_t previewing = mPreviewDrawn ? mPreviewPanel : 0;
+  if (previewing != mToldPreview) {
+    mToldPreview = previewing;
+    mRenderer.SetPreviewPanel(previewing);
+  }
 }
 
 void SettingsWindow::PanelList(const std::vector<PanelDefinition>& panels) {
@@ -1259,8 +1269,9 @@ void SettingsWindow::OpenPicker(bool retarget) {
 
 void SettingsWindow::PanelPreview(const PanelDefinition& panel) {
   if (!mLink && mDevice) {
-    // Reads only: it never claims the layer's status
-    mLink = std::make_unique<HostLink::Client>(mDevice.get(), HostLink::ClientOptions {.mWritesStatus = false});
+    // Reads only: it never claims the layer's status, and isn't a viewer of
+    // every panel (it names its one to the renderer: ADR-049)
+    mLink = std::make_unique<HostLink::Client>(mDevice.get(), HostLink::ClientOptions {.mWritesStatus = false, .mCountsAsViewer = false});
   }
   const float width = ImGui::GetContentRegionAvail().x;
   const float maxHeight = PreviewMaxHeight * mScale;

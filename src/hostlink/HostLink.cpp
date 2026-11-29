@@ -211,7 +211,7 @@ void Client::Update(TimeUtil::TimePoint now) noexcept {
       return;
     }
   }
-  if (now >= mNextHeartbeat) {
+  if (mOptions.mCountsAsViewer && now >= mNextHeartbeat) {
     mNextHeartbeat = now + mOptions.mHostCheckInterval;
     std::atomic_ref<uint64_t> {Block()->mHeader.mViewerHeartbeat}.store(GetTickCount64(), std::memory_order_relaxed);
   }

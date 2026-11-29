@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <format>
 #include <mutex>
@@ -53,6 +54,9 @@ struct RenderLoop::Impl {
   std::optional<Publisher> mPublisher;
   DXGI_FORMAT mRingFormat {DXGI_FORMAT_B8G8R8A8_UNORM};
   bool mLastViewers {false};
+  // The settings window's preview (ADR-049)
+  std::atomic<uint64_t> mPreviewPanel {0};
+  uint64_t mLastPreviewPanel {0};
   // The panel the layer says the head points at (gaze focus)
   uint64_t mFocusedPanel {0};
   // Applies a panel's look (brightness, tint, opacity) as it's drawn
@@ -219,6 +223,12 @@ std::shared_ptr<const TouchPanels> RenderLoop::TouchablePanels() const {
   return mImpl->mTouchPanels;
 }
 
+void RenderLoop::SetPreviewPanel(uint64_t panelID) {
+  if (mImpl->mPreviewPanel.exchange(panelID) != panelID) {
+    FrameWakeup::RequestFrameSoon();
+  }
+}
+
 void RenderLoop::SetPanels(std::vector<PanelDefinition> panels, std::set<uint64_t> hidden) {
   {
     std::scoped_lock lock(mImpl->mPendingMutex);
@@ -291,6 +301,9 @@ void RenderLoop::Impl::MakeSource(HostPanel& panel) {
     }
   });
   if (panel.mSource) {
+    // Unseen until the loop says otherwise (ADR-049: a window isn't even
+    // looked for until its panel is seen)
+    panel.mSource->SetActive(false);
     panel.mSource->SetCrop(panel.mDefinition.mCrop);
     panel.mSource->SetKeepUpdatingWhenCovered(panel.mDefinition.mKeepUpdatingWhenCovered);
     panel.mSource->SetInputWanted(WantsInput(panel.mDefinition));
@@ -848,7 +861,15 @@ void RenderLoop::Impl::Main() {
       std::scoped_lock lock(mStatsMutex);
       mStats.mHasViewers = viewers;
     }
+    // ADR-049: a game or the mirror sees every panel shown; the settings
+    // window only the one it previews
+    const uint64_t preview = mPreviewPanel.load(std::memory_order_relaxed);
+    if (preview != mLastPreviewPanel) {
+      mLastPreviewPanel = preview;
+      Log::Info("Settings window: {}", preview != 0 ? std::format("previewing panel {:X}", preview) : std::string {"no preview"});
+    }
     bool publish = false;
+    bool anyActive = false;
     for (auto& panel: mPanels) {
       // Content that hides by itself (the keyboard): left out of what the
       // layer shows, and idle
@@ -856,18 +877,20 @@ void RenderLoop::Impl::Main() {
         panel->mSourceHidden = sourceHidden;
         publish = true;
       }
-      const bool active = !panel->mHidden && !panel->mSourceHidden && viewers && panel->mSource;
+      const bool seen = viewers || (preview != 0 && panel->mDefinition.mID == preview);
+      const bool active = !panel->mHidden && !panel->mSourceHidden && seen && panel->mSource;
       if (active != panel->mActive) {
         panel->mActive = active;
         if (panel->mSource) {
-          panel->mSource->SetActive(active);// hidden or unwatched: idle (CP-5)
+          panel->mSource->SetActive(active);// hidden or unseen: idle (CP-5), then paused (ADR-049)
         }
         if (active) {
           panel->mDirty->Mark(Panels::Dirty::Structural);
         }
       }
+      anyActive = anyActive || active;
     }
-    if (!viewers) {
+    if (!viewers && !anyActive) {
       if (publish) {
         Publish();
       }

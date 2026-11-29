@@ -14,8 +14,12 @@
 //   (CP-10: the check's answer comes late while a game fills the GPU);
 // - the user's trim (CT-12, in pixels) is applied when drawing, so a new
 //   trim shows at once, without waiting for the window to send a frame;
-// - inactive (hidden, or nobody watching): frames are dropped, the session
-//   stays, so showing again is instant (CP-5);
+// - inactive (hidden, or nobody watching): frames are dropped at once
+//   (CP-5); after 3 s the session closes, so Windows stops copying frames
+//   for us, but the window, the last frame and the helper's leases stay.
+//   Seen again, it's captured again at once, the last frame showing
+//   meanwhile. A source that has never been seen isn't started, nor its
+//   window looked for (ADR-049);
 // - frame-pool resize on a content-size change; captured cursor off; the
 //   capture border off where Windows allows it;
 // - callbacks hold weak references (CP-7) and run under a catch-all (TH-8).
@@ -56,7 +60,8 @@ class WindowCaptureSource final : public Render::ContentSource {
   void Render(ID2D1DeviceContext2* context, Render::PixelSize size, TimeUtil::TimePoint now) override;
   void SetActive(bool active) override;
   void SetCrop(const Render::Crop& crop) override;
-  // HK-1: from capture start (and while hidden: CP-5) until capture stops
+  // HK-1: from capture start (and while hidden or paused: CP-5, ADR-049)
+  // until capture stops
   void SetKeepUpdatingWhenCovered(bool keep) override;
   void SetInputWanted(bool wanted) override;
   std::optional<Render::InputTarget> Input() const override;
@@ -76,6 +81,9 @@ class WindowCaptureSource final : public Render::ContentSource {
   uint64_t WindowGaps() const noexcept;
   uint64_t LateDraws() const noexcept;
   bool IsCapturing() const noexcept;
+  // Paused while nobody sees it (ADR-049), and how often so far
+  bool IsPaused() const noexcept;
+  uint64_t Pauses() const noexcept;
 
  private:
   struct State;

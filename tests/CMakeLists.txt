@@ -269,6 +269,12 @@ odvr_test(settings-window-test NO_CTEST SOURCES settings-window-test.cpp DEPS od
 add_dependencies(settings-window-test OpenDesktopVR)
 add_test(NAME settings-window-test COMMAND settings-window-test $<TARGET_FILE:OpenDesktopVR>)
 set_tests_properties(settings-window-test PROPERTIES TIMEOUT 150)
+# The real host capturing only what someone sees: the settings window's
+# preview, and a pause once it closes (ADR-049)
+odvr_test(capture-host-test NO_CTEST SOURCES capture-host-test.cpp DEPS odvr::settings odvr::core)
+add_dependencies(capture-host-test OpenDesktopVR click-target)
+add_test(NAME capture-host-test COMMAND capture-host-test $<TARGET_FILE:OpenDesktopVR> $<TARGET_FILE:click-target>)
+set_tests_properties(capture-host-test PROPERTIES TIMEOUT 120)
 
 # Tests that need a real PC's desktop: they inject input into real windows,
 # need the foreground, open browsers, capture windows, or hold the program
@@ -276,7 +282,7 @@ set_tests_properties(settings-window-test PROPERTIES TIMEOUT 150)
 # with "ctest -LE desktop"; they run locally, and before every release.
 set_tests_properties(
   apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test
-  settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
+  capture-host-test settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
   PROPERTIES LABELS desktop
 )
 

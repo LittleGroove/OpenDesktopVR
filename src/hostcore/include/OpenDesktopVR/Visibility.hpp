@@ -6,8 +6,10 @@
 // - Enabled (stored, the settings window) means "this panel exists in VR";
 //   hidden (runtime only: keybinds and the tray) hides it for now, and is
 //   forgotten when the host restarts. A panel shows when it's enabled and
-//   not hidden. A hidden panel keeps its capture, so showing it is instant
-//   (CP-5).
+//   not hidden. A hidden panel's capture stops copying frames at once and
+//   pauses after 3 s, keeping its last frame and its app helper, so showing
+//   it is instant: the last frame at once, a new one about 50 ms later
+//   (CP-5, ADR-049).
 // - Show or hide all: if any panel is showing, hide all of them; if none
 //   is, clear every hide; if none is even enabled, enable them all, so the
 //   toggle never seems to do nothing.

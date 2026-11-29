@@ -315,6 +315,7 @@ class SettingsWindow {
   std::unique_ptr<HostLink::Client> mLink;
   std::map<ID3D11Texture2D*, winrt::com_ptr<ID3D11ShaderResourceView>> mPreviewViews;
   uint64_t mPreviewPanel {0};
+  uint64_t mToldPreview {0};// the renderer's preview panel, as last told (ADR-049)
   uint64_t mPreviewVersion {0};
   bool mPreviewDrawn {false};// this frame
   bool mPreviewShowing {false};// an image, not a placeholder

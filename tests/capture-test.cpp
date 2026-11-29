@@ -4,7 +4,9 @@
 // Window capture (doc 04; CP-1, CP-3, CP-5, CP-6, CP-7, CP-10): match rules,
 // and a real window (the click-target tool, in its own process) captured
 // into a panel texture: client area only, resize, frames dropped while
-// inactive, window closed and reopened; a changing window drawn at its own
+// inactive, then paused after 3 s and captured again at once when seen
+// (ADR-049), never started while never seen, window closed and reopened;
+// a changing window drawn at its own
 // rate, also while a game-like load fills the GPU, and a window repainting
 // the same pixels still skipped.
 //
@@ -361,6 +363,62 @@ int main(int argc, char** argv) {
     Check(source.FramesArrived() > arrived, "frames still arrive (the session stays)");
     Check(source.FramesCopied() == copied, "but none is copied");
     source.SetActive(true);
+  });
+
+  Scenario("ADR-049: unseen for 3 s, the capture pauses; its last frame and the helper stay; seen again, captured at once", [&] {
+    WaitFor([&] { return source.Prepare() != Render::Readiness::Pending; }, 2s);
+    RenderAndSample(*gpu, source, 0, 0);// take anything pending
+    const int leased = leases;
+    const int letGo = released;
+    const auto before = source.Size();
+    source.SetActive(false);
+    source.Maintain(TimeUtil::Now());
+    Check(source.IsCapturing() && !source.IsPaused(), "unseen: still capturing for a moment (a quick show again costs nothing)");
+    std::this_thread::sleep_for(3200ms);
+    source.Maintain(TimeUtil::Now());
+    Check(source.IsPaused() && !source.IsCapturing() && source.Pauses() == 1, "3 s later: paused, its session closed");
+    const auto arrived = source.FramesArrived();
+    SetWindowPos(window, nullptr, 0, 0, 720, 460, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(window, nullptr, TRUE);
+    std::this_thread::sleep_for(800ms);
+    source.Maintain(TimeUtil::Now());
+    Check(source.FramesArrived() == arrived, std::format("resized and repainted while paused: no frame came ({}): Windows copied nothing for us",
+      source.FramesArrived() - arrived));
+    Check(leases == leased && released == letGo, "the helper's lease is kept: it stays loaded in the app");
+    const auto kept = source.Size();
+    Check(kept.mWidth == before.mWidth && kept.mHeight == before.mHeight && RenderAndSample(*gpu, source, 2, 2) != 0,
+      "its last frame is still there to show");
+    const auto start = std::chrono::steady_clock::now();
+    source.SetActive(true);
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    Check(source.IsCapturing() && !source.IsPaused(), std::format("seen again: capturing at once ({:.0f} ms)", ms));
+    const bool came = WaitFor([&] { return source.FramesArrived() > arrived; }, 3s);
+    const auto first = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    Check(came, std::format("its first new frame {:.0f} ms after it was seen", first));
+    RECT client {};
+    GetClientRect(window, &client);
+    Check(WaitFor([&] {
+      source.Prepare();
+      const auto size = source.Size();
+      return size.mWidth == static_cast<uint32_t>(client.right) && size.mHeight == static_cast<uint32_t>(client.bottom);
+    }, 5s), "and it shows the window as it is now (resized while paused)");
+    Check(leases == leased, "no new lease was needed");
+  });
+
+  Scenario("ADR-049: a panel never seen isn't captured, nor its window looked for", [&] {
+    Capture::WindowCaptureSource unseen {*gpu, {WindowMatch::FromWindow(*info), L"Unseen"}, [] {}};
+    unseen.SetActive(false);// as the render loop does, as soon as it's made
+    auto now = TimeUtil::Now();
+    for (int i = 0; i < 3; ++i) {
+      unseen.Maintain(now);
+      now += 2s;
+    }
+    Check(!unseen.IsCapturing() && unseen.FramesArrived() == 0 && unseen.Describe() == L"Not shown: not captured",
+      "never seen: not captured, and it says so");
+    const auto start = std::chrono::steady_clock::now();
+    unseen.SetActive(true);
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    Check(unseen.IsCapturing(), std::format("seen: found and captured at once, not at the next once-a-second check ({:.0f} ms)", ms));
   });
 
   Scenario("Capture started on a window with no size yet recovers once it has one (doc 11, robustness)", [&] {
