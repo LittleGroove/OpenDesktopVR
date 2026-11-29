@@ -119,8 +119,9 @@ bool WaitShown(DocumentSource& source, Done&& done, std::chrono::milliseconds li
   return false;
 }
 
-// What the source draws: rendered into a texture and read back
-std::optional<uint32_t> DrawnColor(Render::GpuDevice& gpu, DocumentSource& source) {
+// What the source draws: rendered into a texture and read back, at `fx`,
+// `fy` across the panel
+std::optional<uint32_t> DrawnColor(Render::GpuDevice& gpu, DocumentSource& source, float fx = 0.5f, float fy = 0.25f) {
   const auto size = source.Size();
   auto* context = gpu.D2D();
   winrt::com_ptr<ID2D1Bitmap1> target;
@@ -145,7 +146,9 @@ std::optional<uint32_t> DrawnColor(Render::GpuDevice& gpu, DocumentSource& sourc
   if (FAILED(readable->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
     return std::nullopt;
   }
-  const auto* p = mapped.bits + static_cast<std::size_t>(size.mHeight / 4) * mapped.pitch + (size.mWidth / 2) * 4;
+  const auto x = std::min(size.mWidth - 1, static_cast<uint32_t>(fx * size.mWidth));
+  const auto y = std::min(size.mHeight - 1, static_cast<uint32_t>(fy * size.mHeight));
+  const auto* p = mapped.bits + static_cast<std::size_t>(y) * mapped.pitch + x * 4;
   const uint32_t rgb = (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[1]) << 8) | p[0];
   readable->Unmap();
   return rgb;
@@ -235,6 +238,42 @@ int wmain() {
     Check(StepPage(1, 10, 5) == 4 && StepPage(4, -10, 5) == 0, "big steps stop at the ends too");
   });
 
+  Scenario("M8d: the zoomed view: kept within the page; a pinch keeps its point under the fingers; two fingers pan (ADR-050)", [&] {
+    const auto whole = Clamped({});
+    Check(whole.mZoom == 1 && whole.mCenter.mU == 0.5f && whole.mCenter.mV == 0.5f && !whole.Zoomed(), "unzoomed: the whole page");
+    Check(Clamped({9, {0.1f, 0.9f}}).mZoom == MaxZoom, "at most 4 times");
+    const auto corner = Clamped({2, {0, 0}});
+    Check(corner.mCenter.mU == 0.25f && corner.mCenter.mV == 0.25f, "at 2x, never past the top-left: centred a quarter in");
+    Check(Clamped({std::nanf(""), {0.5f, 0.5f}}) == PageZoom {}, "nonsense: unzoomed");
+    // Spread to twice, at the panel's top-left quarter's centre
+    const auto pinched = Pinched({}, 2.0f, {0.25f, 0.25f}, {0.25f, 0.25f});
+    const auto under = PageAt(pinched, 0.25f, 0.25f);
+    Check(pinched.mZoom == 2 && std::abs(under.mU - 0.25f) < 1e-5f && std::abs(under.mV - 0.25f) < 1e-5f,
+      std::format("twice, the page point under the fingers still under them ({:.3f}, {:.3f})", under.mU, under.mV));
+    const auto rect = InView(pinched);
+    Check(std::abs(rect.mLeft - 0.125f) < 1e-5f && std::abs(rect.mRight - 0.625f) < 1e-5f,
+      "half the page in view each way, around the pinched point");
+    const auto quarter = InView(Pinched({}, 2.0f, {0, 0}, {0, 0}));
+    Check(std::abs(quarter.mLeft) < 1e-5f && std::abs(quarter.mRight - 0.5f) < 1e-5f && std::abs(quarter.mBottom - 0.5f) < 1e-5f,
+      "pinched at the top-left corner: the top-left quarter in view");
+    const auto panned = Panned(Pinched({}, 2.0f, {0.5f, 0.5f}, {0.5f, 0.5f}), -0.2f, 0);
+    Check(std::abs(panned.mCenter.mU - 0.6f) < 1e-5f,
+      std::format("fingers moving left 0.2 at 2x: the page follows, its centre 0.1 further right ({:.3f})", panned.mCenter.mU));
+    Check(Panned({}, 0.3f, 0.3f) == PageZoom {}, "unzoomed, nothing pans");
+    Check(Pinched(pinched, 0.25f, {0.5f, 0.5f}, {0.5f, 0.5f}) == PageZoom {}, "closed back past 1x: the whole page again");
+    ZoomBoard board;
+    int told = 0;
+    board.Listen(3, [&] { ++told; });
+    board.SetView(3, {2, {0.3f, 0.3f}});
+    board.SetView(3, {2, {0.3f, 0.3f}});
+    board.SetHover(3, HoverEdge::Left);
+    Check(told == 2 && board.Get(3).mHover == HoverEdge::Left && board.Get(3).mView.mZoom == 2,
+      "the board: each change tells its source once; the same again tells nothing");
+    board.Forget(3);
+    board.SetView(3, {3, {0.5f, 0.5f}});
+    Check(told == 2, "forgotten: not told");
+  });
+
   const bool pdf = PdfAvailable();
   if (!pdf) {
     ++gSkipped;
@@ -322,6 +361,11 @@ int wmain() {
     }
     Check(Near(PixelAt(*drawn, 32, 64), 0xC02020) && Near(PixelAt(*drawn, 224, 64), 0x2040C0),
       std::format("left and right in their colours ({}, {})", Hex(PixelAt(*drawn, 32, 64)), Hex(PixelAt(*drawn, 224, 64))));
+    // M8d: only a part, for a zoomed view: decoded larger, then cropped
+    const auto right = (*opened)->DrawPart(0, 256, {0.5f, 0.0f, 1.0f, 1.0f}, canceller);
+    Check(right && right->mWidth >= 250 && right->mWidth <= 260 && Near(PixelAt(*right, 4, right->mHeight / 2), 0x2040C0)
+        && Near(PixelAt(*right, right->mWidth - 4, right->mHeight / 2), 0x2040C0),
+      right ? std::format("its right half alone, about 256 wide ({} x {}), all blue", right->mWidth, right->mHeight) : right.error());
     const auto broken = root / L"broken.png";
     WriteBytes(broken, "\x89PNG\r\n\x1A\nnot really");
     auto brokenOpened = Document::Open(broken, canceller);
@@ -499,6 +543,45 @@ int wmain() {
       }
       const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       Check(ms < 2000, std::format("gone in {:.0f} ms", ms));
+    });
+
+    Scenario("M8d: a zoomed page: scaled at once, then the part in view drawn sharp; an edge's arrow (ADR-050)", [&] {
+      const auto path = root / L"Quarter.pdf";
+      // A blue page with a red top-left quarter, no text
+      const PageSpec quarter[] {{.mWidth = 612, .mHeight = 792, .mColor = Colors[2], .mText = false, .mCorner = Colors[0]}};
+      WriteBytes(path, MakePdf(quarter));
+      auto zoom = std::make_shared<ZoomBoard>();
+      DocumentSource source {*gpu, {.mPath = path, .mName = L"Quarter", .mPanelID = 30, .mView = {0, 630}, .mZoom = zoom}, [] {}};
+      if (!Check(WaitShown(source, [](const auto& shown) { return shown.mImage != nullptr; }, 20s), "the page shown")) {
+        return;
+      }
+      const auto topLeft = DrawnColor(*gpu, source, 0.25f, 0.25f);
+      const auto bottomRight = DrawnColor(*gpu, source, 0.75f, 0.75f);
+      Check(topLeft && Near(*topLeft, Colors[0]) && bottomRight && Near(*bottomRight, Colors[2]), "unzoomed: red top-left, blue elsewhere");
+      zoom->SetView(30, {2, {0.25f, 0.25f}});// the top-left quarter
+      source.Prepare();
+      Check(source.ShownNow().mView.mZoom == 2 && !source.ShownNow().mSharp, "zoomed at once: the page scaled, not yet drawn sharp");
+      const auto scaled = DrawnColor(*gpu, source, 0.75f, 0.75f);
+      Check(scaled && Near(*scaled, Colors[0]), "the top-left quarter fills the panel: red where it was blue");
+      const auto start = std::chrono::steady_clock::now();
+      Check(WaitShown(source, [](const auto& shown) { return shown.mSharp != nullptr; }, 5s), "then the part in view, drawn sharp");
+      const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      Check(ms >= 100, std::format("once the view had been still for 150 ms ({:.0f} ms)", ms));
+      const auto& sharp = *source.ShownNow().mSharp;
+      Check(sharp.mWidth == source.ShownNow().mImage->mWidth && sharp.mHeight == source.ShownNow().mImage->mHeight
+          && Near(PixelAt(sharp, 2, 2), Colors[0]) && Near(PixelAt(sharp, sharp.mWidth - 3, sharp.mHeight - 3), Colors[0]),
+        "at the panel's own size, all red: just the quarter");
+      const auto drawn = DrawnColor(*gpu, source, 0.95f, 0.95f);
+      Check(drawn && Near(*drawn, Colors[0]), "and that's what the panel shows");
+      zoom->SetHover(30, HoverEdge::Left);
+      source.Prepare();
+      const auto arrow = DrawnColor(*gpu, source, 0.055f, 0.5f);
+      Check(source.ShownNow().mHover == HoverEdge::Left && arrow && ((*arrow >> 16) & 0xFF) < 0xC0,
+        std::format("a fingertip at the left edge: a faint arrow there ({})", arrow ? Hex(*arrow) : "none"));
+      zoom->SetView(30, {});
+      zoom->SetHover(30, HoverEdge::None);
+      source.Prepare();
+      Check(!source.ShownNow().mView.Zoomed() && !source.ShownNow().mSharp, "zoomed out: the whole page again");
     });
 
     // ---- M8b: reloads (ADR-048) ----

@@ -15,6 +15,7 @@ odvr_module(
   Document.cpp
   DirectoryWatch.cpp
   DocumentSource.cpp
+  PageZoom.cpp
   DEPS
   odvr::render
   odvr::core
