@@ -269,6 +269,14 @@ struct CursorUpdate {
   // Mouse wheel movement, in the units of WM_MOUSEWHEEL (120 per notch);
   // positive scrolls up, i.e. the content moves down with the fingers
   int32_t mWheel {0};
+  // M8d (ADR-050): while two fingers touch and move, how far they moved
+  // since the last update, across the panel (0 to 1 is its whole width or
+  // height), both ways; the content follows them. Documents pan with it;
+  // windows still take only mWheel
+  float mScrollU {0};
+  float mScrollV {0};
+  // The touch is the two-finger (scroll) pose, not the pointing one
+  bool mTwoFingers {false};
 
   constexpr bool operator==(const CursorUpdate&) const noexcept = default;
 };
@@ -424,6 +432,13 @@ class Tracker final {
     float mScrollTravel {};
     bool mIsScrolling {false};
     int32_t mPendingWheel {0};
+    // ... and its movement both ways (ADR-050): where the fingers were, how
+    // far they've gone in all (meters), whether that's enough to count,
+    // and what's to send
+    Vector2 mPanUV {};
+    float mPanTravel {};
+    bool mIsPanning {false};
+    Vector2 mPendingPan {};
 
     OneEuroFilter mCursorFilter;
     OneEuroFilter mTouchFilter;
