@@ -14,6 +14,9 @@
 // - M8b (ADR-048): the thread watches the file or folder, and a change
 //   shows it again on the same page (DOC-1, DOC-4 to DOC-6). The old one
 //   stays up until the new one is complete; unchanged files stay drawn.
+// - M8d (ADR-050): the panel's zoomed view. The page drawn already is
+//   scaled and moved at once; 150 ms after the view settles, the part in
+//   view is drawn sharp. A fingertip at an edge shows an arrow there.
 #pragma once
 
 #include <OpenDesktopVR/ContentSource.hpp>
@@ -21,6 +24,7 @@
 #include <OpenDesktopVR/DocumentStatus.hpp>
 #include <OpenDesktopVR/GpuDevice.hpp>
 #include <OpenDesktopVR/PageCache.hpp>
+#include <OpenDesktopVR/PageZoom.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -45,6 +49,8 @@ struct DocumentSourceOptions {
   // counts only if its file is gone
   PageKey mStartKey;
   std::shared_ptr<StatusBoard> mBoard;// may be null
+  // The panel's zoom and pan, and a hovered edge (M8d, ADR-050); may be null
+  std::shared_ptr<ZoomBoard> mZoom;
   std::size_t mCacheBytes {DefaultCacheBytes};
 };
 
@@ -69,6 +75,11 @@ class DocumentSource final : public Render::ContentSource {
     std::shared_ptr<const PageImage> mImage;// null: a message instead
     uint32_t mPage {0};
     std::wstring mMessage;
+    // ADR-050: the zoomed view, the part in view drawn sharp for it (null:
+    // the page scaled meanwhile), and a hovered edge's arrow
+    PageZoom mView;
+    std::shared_ptr<const PageImage> mSharp;
+    HoverEdge mHover {HoverEdge::None};
   };
   const Shown& ShownNow() const noexcept {
     return mShown;
@@ -82,6 +93,9 @@ class DocumentSource final : public Render::ContentSource {
   struct Shared;
   void Work(std::stop_token stop);
   void CreateResources(ID2D1DeviceContext2* context);
+  static bool Upload(ID2D1DeviceContext2* context, const std::shared_ptr<const PageImage>& image, winrt::com_ptr<ID2D1Bitmap1>& bitmap,
+    std::shared_ptr<const PageImage>& uploaded);
+  void DrawEdgeArrow(ID2D1DeviceContext2* context, const D2D1_RECT_F& all, bool right);
 
   DocumentSourceOptions mOptions;
   Render::MarkDirty mMarkDirty;
@@ -95,6 +109,10 @@ class DocumentSource final : public Render::ContentSource {
   winrt::com_ptr<ID2D1SolidColorBrush> mBrush;
   winrt::com_ptr<ID2D1Bitmap1> mBitmap;
   std::shared_ptr<const PageImage> mUploaded;
+  winrt::com_ptr<ID2D1Bitmap1> mSharpBitmap;
+  std::shared_ptr<const PageImage> mSharpUploaded;
+  winrt::com_ptr<ID2D1SolidColorBrush> mArrowBack;
+  winrt::com_ptr<ID2D1SolidColorBrush> mArrowFore;
   ID2D1DeviceContext2* mResourcesFor {nullptr};
   // Last: started once everything above exists, stopped first
   std::jthread mWorker;

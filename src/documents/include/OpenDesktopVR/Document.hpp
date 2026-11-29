@@ -16,6 +16,7 @@
 
 #include <OpenDesktopVR/DocumentFormats.hpp>
 #include <OpenDesktopVR/PageCache.hpp>
+#include <OpenDesktopVR/PageZoom.hpp>
 
 #include <winrt/Windows.Foundation.h>
 
@@ -117,9 +118,13 @@ class Document {
   // Draws a page (from 0) `width` pixels wide (DrawSizeFor); or why it
   // can't (DOC-3)
   std::expected<PageImage, std::string> Draw(uint32_t page, uint32_t width, Canceller& canceller);
+  // Draws only `part` of a page (fractions of it), at the size the whole page
+  // gets at `width`: a zoomed view, sharp (M8d, ADR-050)
+  std::expected<PageImage, std::string> DrawPart(uint32_t page, uint32_t width, const PageRect& part, Canceller& canceller);
 
  private:
   Document();
+  std::expected<PageImage, std::string> DrawAny(uint32_t page, uint32_t width, const PageRect* part, Canceller& canceller);
   struct Impl;
   std::unique_ptr<Impl> mImpl;
 };

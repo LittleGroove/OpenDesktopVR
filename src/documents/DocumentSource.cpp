@@ -42,6 +42,8 @@ constexpr auto QuickRetry = 100ms;
 constexpr auto ReportAfter = 5s;
 // Reloads after the first are logged at most this often
 constexpr auto ReloadLogEvery = 60s;
+// ADR-050: a zoomed view is drawn sharp once it has been still this long
+constexpr auto SharpAfter = 150ms;
 
 // Each open or reload's layout number, unique in the process: a source made
 // again for the same panel (a profile switched back to) never repeats one
@@ -78,6 +80,11 @@ struct DocumentSource::Shared {
   PageCache mCache;
   std::map<uint32_t, std::string> mPageProblems;// pages that can't be drawn, and why (DOC-3)
   uint64_t mVersion {0};// a change the render thread should see
+  // A zoomed view drawn sharp (ADR-050): for this page, view and width
+  std::shared_ptr<const PageImage> mSharp;
+  uint32_t mSharpPage {UINT32_MAX};
+  PageZoom mSharpView;
+  uint32_t mSharpWidth {0};
   // For the stats line
   uint32_t mReloads {0};
   uint64_t mDrawn {0};
@@ -101,6 +108,21 @@ DocumentSource::DocumentSource(Render::GpuDevice& gpu, DocumentSourceOptions opt
   if (mOptions.mBoard) {
     mOptions.mBoard->Set(mOptions.mPanelID, {});
   }
+  if (mOptions.mZoom) {
+    // A new view: Prepare looks again, the thread may draw it sharp. Weak:
+    // the board may call after this source has gone
+    std::weak_ptr<Shared> weak = mShared;
+    mOptions.mZoom->Listen(mOptions.mPanelID, [weak, dirty = mMarkDirty] {
+      if (const auto shared = weak.lock()) {
+        {
+          std::scoped_lock lock(shared->mMutex);
+          ++shared->mVersion;
+        }
+        shared->Wake();
+        dirty();
+      }
+    });
+  }
   mWorker = std::jthread([this](std::stop_token stop) { Work(std::move(stop)); });
 }
 
@@ -111,6 +133,9 @@ DocumentSource::~DocumentSource() {
   mShared->Wake();
   if (mOptions.mBoard) {
     mOptions.mBoard->Remove(mOptions.mPanelID);
+  }
+  if (mOptions.mZoom) {
+    mOptions.mZoom->Forget(mOptions.mPanelID);
   }
 }
 
@@ -140,6 +165,9 @@ void DocumentSource::Work(std::stop_token stop) {
       anchor = mOptions.mStartKey;
     }
     uint32_t layout = 0;// this source's latest
+    // The zoomed view, and since when it's been still (ADR-050)
+    PageZoom seenView;
+    Clock::time_point viewSince {};
     Clock::time_point lastReloadLog {};
     uint32_t reloadsNotLogged = 0;
     const auto publish = [&](const DocumentStatus& status) {
@@ -317,9 +345,17 @@ void DocumentSource::Work(std::stop_token stop) {
         continue;
       }
 
-      // What to draw: the page in view, then the ones around it
+      // What to draw: the page in view, then a zoomed view sharp, then the
+      // pages around it
       std::optional<uint32_t> job;
       bool inView = false;
+      bool sharp = false;
+      std::optional<Clock::time_point> sharpAt;// a zoomed view settles then
+      const PageZoom zoom = mOptions.mZoom ? mOptions.mZoom->Get(mOptions.mPanelID).mView : PageZoom {};
+      if (zoom != seenView) {
+        seenView = zoom;
+        viewSince = Clock::now();
+      }
       std::optional<DocumentStatus> turned;// the page in view changed: its identity goes to the host
       {
         std::unique_lock lock(shared.mMutex);
@@ -336,9 +372,17 @@ void DocumentSource::Work(std::stop_token stop) {
             turned = shared.mStatus;
           }
           const auto wanted = [&](uint32_t p) { return !shared.mCache.Has(p, view.mWidth) && !shared.mPageProblems.contains(p); };
+          const bool sharpWanted = zoom.Zoomed() && shared.mStatus.mState == DocumentState::Ready
+            && !(shared.mSharpPage == page && shared.mSharpView == zoom && shared.mSharpWidth == view.mWidth)
+            && !shared.mPageProblems.contains(page);
           if (wanted(page)) {
             job = page;
             inView = true;
+          } else if (sharpWanted && Clock::now() - viewSince >= SharpAfter) {
+            job = page;
+            sharp = true;
+          } else if (sharpWanted) {
+            sharpAt = viewSince + SharpAfter;
           } else if (shared.mActive && noRoomFor != view) {
             for (const int step: Ahead) {
               const int64_t p = static_cast<int64_t>(page) + step;
@@ -358,9 +402,11 @@ void DocumentSource::Work(std::stop_token stop) {
         // in, a reload is due, or it ends
         const HANDLE handles[] {shared.mWake.get(), watch ? watch->Event() : nullptr};
         DWORD timeout = INFINITE;
-        if (reloadAt) {
-          const auto left = std::chrono::ceil<std::chrono::milliseconds>(*reloadAt - Clock::now()).count();
-          timeout = static_cast<DWORD>(std::clamp<int64_t>(left, 0, 60'000));
+        for (const auto& at: {reloadAt, sharpAt}) {
+          if (at) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(*at - Clock::now()).count();
+            timeout = std::min(timeout, static_cast<DWORD>(std::clamp<int64_t>(left, 0, 60'000)));
+          }
         }
         WaitForMultipleObjects(watch ? 2 : 1, handles, FALSE, timeout);
         continue;
@@ -369,7 +415,8 @@ void DocumentSource::Work(std::stop_token stop) {
       const auto start = Clock::now();
       std::expected<PageImage, std::string> drawn = std::unexpected(std::string {"This page can't be drawn"});
       try {
-        drawn = document->Draw(*job, view.mWidth, shared.mCanceller);
+        drawn = sharp ? document->DrawPart(*job, view.mWidth, InView(zoom), shared.mCanceller)
+                      : document->Draw(*job, view.mWidth, shared.mCanceller);
       } catch (const winrt::hresult_canceled&) {
         break;
       } catch (...) {
@@ -380,6 +427,18 @@ void DocumentSource::Work(std::stop_token stop) {
       }
       const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
       bool show = false;
+      if (sharp) {
+        // Kept for that page, view and width; shown while they're current
+        std::unique_lock lock(shared.mMutex);
+        shared.mSharp = drawn ? std::make_shared<const PageImage>(std::move(*drawn)) : nullptr;
+        shared.mSharpPage = *job;
+        shared.mSharpView = zoom;
+        shared.mSharpWidth = view.mWidth;
+        ++shared.mVersion;
+        lock.unlock();
+        mMarkDirty();
+        continue;
+      }
       {
         std::unique_lock lock(shared.mMutex);
         ++shared.mDrawn;
@@ -454,6 +513,9 @@ void DocumentSource::Maintain(TimeUtil::TimePoint) {
 
 Render::Readiness DocumentSource::Prepare() {
   Shown next;
+  // Read before this source's lock: the board's own lock is never held
+  // while taking it
+  const auto zoom = mOptions.mZoom ? mOptions.mZoom->Get(mOptions.mPanelID) : ZoomBoard::Entry {};
   {
     std::scoped_lock lock(mShared->mMutex);
     if (mShared->mVersion == mSeenVersion) {
@@ -469,15 +531,27 @@ Render::Readiness DocumentSource::Prepare() {
       next.mMessage = std::format(L"Opening {}...", mOptions.mName);
     } else if (auto image = mShared->mCache.Get(next.mPage, view.mWidth)) {
       next.mImage = std::move(image);
+      next.mView = zoom.mView;
+      next.mHover = zoom.mHover;
+      const auto& s = *mShared;
+      if (zoom.mView.Zoomed() && s.mSharpPage == next.mPage && s.mSharpView == zoom.mView && s.mSharpWidth == view.mWidth) {
+        next.mSharp = s.mSharp;
+      }
     } else if (const auto problem = mShared->mPageProblems.find(next.mPage); problem != mShared->mPageProblems.end()) {
       next.mMessage = StringUtil::Widen(std::format("Page {} of {}\n{}", next.mPage + 1, status.mPageCount, problem->second));
     } else if (mShown.mImage) {
-      return Render::Readiness::Unchanged;// being drawn: the last page stays up meanwhile
+      // Being drawn: the last page stays up meanwhile, with the view as it
+      // is now
+      next = mShown;
+      next.mView = zoom.mView;
+      next.mHover = zoom.mHover;
+      next.mSharp = nullptr;
     } else {
       next.mMessage = std::format(L"Page {} of {}...", next.mPage + 1, status.mPageCount);
     }
   }
-  if (next.mImage == mShown.mImage && next.mMessage == mShown.mMessage && next.mPage == mShown.mPage) {
+  if (next.mImage == mShown.mImage && next.mMessage == mShown.mMessage && next.mPage == mShown.mPage && next.mView == mShown.mView
+      && next.mSharp == mShown.mSharp && next.mHover == mShown.mHover) {
     return Render::Readiness::Unchanged;
   }
   mShown = std::move(next);
@@ -503,7 +577,13 @@ void DocumentSource::CreateResources(ID2D1DeviceContext2* context) {
   mTextFormat = nullptr;
   mBitmap = nullptr;// made by the old context's device
   mUploaded = nullptr;
+  mSharpBitmap = nullptr;
+  mSharpUploaded = nullptr;
+  mArrowBack = nullptr;
+  mArrowFore = nullptr;
   winrt::check_hresult(context->CreateSolidColorBrush(Rgb(Theme::Text), mBrush.put()));
+  winrt::check_hresult(context->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.35f), mArrowBack.put()));
+  winrt::check_hresult(context->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 0.9f), mArrowFore.put()));
   winrt::check_hresult(mDWrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_STRETCH_NORMAL, 28.0f, L"", mTextFormat.put()));
   mTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -519,22 +599,22 @@ void DocumentSource::Render(ID2D1DeviceContext2* context, Render::PixelSize size
   const D2D1_RECT_F all {0, 0, static_cast<float>(size.mWidth), static_cast<float>(size.mHeight)};
   const auto& image = mShown.mImage;
   if (image && image->mWidth == size.mWidth && image->mHeight == size.mHeight) {
-    if (mUploaded != image) {
-      const D2D1_SIZE_U pixels {image->mWidth, image->mHeight};
-      const UINT32 pitch = image->mWidth * 4;
-      if (mBitmap && mBitmap->GetPixelSize().width == pixels.width && mBitmap->GetPixelSize().height == pixels.height) {
-        winrt::check_hresult(mBitmap->CopyFromMemory(nullptr, image->mPixels.data(), pitch));
-      } else {
-        mBitmap = nullptr;
-        const auto properties = D2D1::BitmapProperties1(
-          D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        winrt::check_hresult(context->CreateBitmap(pixels, image->mPixels.data(), pitch, properties, mBitmap.put()));
-      }
-      mUploaded = image;
-    }
+    Upload(context, image, mBitmap, mUploaded);
     // White under a page with see-through parts (an image), as viewers do
     context->Clear(D2D1::ColorF(D2D1::ColorF::White));
-    context->DrawBitmap(mBitmap.get(), all, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    if (mShown.mSharp && mShown.mView.Zoomed() && Upload(context, mShown.mSharp, mSharpBitmap, mSharpUploaded)) {
+      // The part in view, drawn sharp for this view
+      context->DrawBitmap(mSharpBitmap.get(), all, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    } else {
+      // The page drawn already, scaled to the view: at once, softer
+      const auto part = InView(mShown.mView);
+      const D2D1_RECT_F source {part.mLeft * image->mWidth, part.mTop * image->mHeight, part.mRight * image->mWidth,
+        part.mBottom * image->mHeight};
+      context->DrawBitmap(mBitmap.get(), all, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, &source);
+    }
+    if (mShown.mHover != HoverEdge::None) {
+      DrawEdgeArrow(context, all, mShown.mHover == HoverEdge::Right);
+    }
     return;
   }
   context->Clear(Rgb(Theme::Background));
@@ -542,6 +622,47 @@ void DocumentSource::Render(ID2D1DeviceContext2* context, Render::PixelSize size
   const float margin = all.right / 12;
   context->DrawText(message.c_str(), static_cast<UINT32>(message.size()), mTextFormat.get(),
     {margin, margin, all.right - margin, all.bottom - margin}, mBrush.get());
+}
+
+// Onto the GPU once per image: into the same bitmap if it fits, else a new one
+bool DocumentSource::Upload(ID2D1DeviceContext2* context, const std::shared_ptr<const PageImage>& image,
+  winrt::com_ptr<ID2D1Bitmap1>& bitmap, std::shared_ptr<const PageImage>& uploaded) {
+  if (!image || image->mWidth == 0 || image->mHeight == 0) {
+    return false;
+  }
+  if (uploaded != image) {
+    const D2D1_SIZE_U pixels {image->mWidth, image->mHeight};
+    const UINT32 pitch = image->mWidth * 4;
+    if (bitmap && bitmap->GetPixelSize().width == pixels.width && bitmap->GetPixelSize().height == pixels.height) {
+      winrt::check_hresult(bitmap->CopyFromMemory(nullptr, image->mPixels.data(), pitch));
+    } else {
+      bitmap = nullptr;
+      const auto properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+      winrt::check_hresult(context->CreateBitmap(pixels, image->mPixels.data(), pitch, properties, bitmap.put()));
+    }
+    uploaded = image;
+  }
+  return true;
+}
+
+// A faint arrow at an edge a fingertip hovers at: a tap there turns the page
+// (ADR-050, doc 05)
+void DocumentSource::DrawEdgeArrow(ID2D1DeviceContext2* context, const D2D1_RECT_F& all, bool right) {
+  const float w = all.right * 0.07f;
+  const float h = std::min(all.bottom * 0.12f, w * 2.2f);
+  const float margin = all.right * 0.02f;
+  const float left = right ? all.right - margin - w : margin;
+  const float top = (all.bottom - h) / 2;
+  context->FillRoundedRectangle({{left, top, left + w, top + h}, w * 0.3f, w * 0.3f}, mArrowBack.get());
+  // A chevron pointing the way the page turns
+  const float cx = left + w / 2;
+  const float cy = top + h / 2;
+  const float dx = w * 0.18f * (right ? 1.0f : -1.0f);
+  const float dy = h * 0.22f;
+  const float stroke = std::max(2.0f, w * 0.12f);
+  context->DrawLine({cx - dx, cy - dy}, {cx + dx, cy}, mArrowFore.get(), stroke);
+  context->DrawLine({cx + dx, cy}, {cx - dx, cy + dy}, mArrowFore.get(), stroke);
 }
 
 // ---- Any thread ----------------------------------------------------------------

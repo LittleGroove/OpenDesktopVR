@@ -23,6 +23,8 @@ struct PageSpec {
   float mHeight {792};
   uint32_t mColor {0xFF0000};// 0xRRGGBB, the whole page
   bool mText {true};
+  // Nonzero: the page's top-left quarter in this colour (zoom tests)
+  uint32_t mCorner {0};
 };
 
 inline std::string MakePdf(std::span<const PageSpec> pages) {
@@ -47,6 +49,11 @@ inline std::string MakePdf(std::span<const PageSpec> pages) {
       page.mWidth, page.mHeight, pageObject(i) + 1));
     auto content = std::format("{:.4f} {:.4f} {:.4f} rg 0 0 {:g} {:g} re f", ((page.mColor >> 16) & 0xFF) / 255.0,
       ((page.mColor >> 8) & 0xFF) / 255.0, (page.mColor & 0xFF) / 255.0, page.mWidth, page.mHeight);
+    if (page.mCorner != 0) {
+      // PDF counts up from the bottom: the top-left quarter starts half way up
+      content += std::format("\n{:.4f} {:.4f} {:.4f} rg 0 {:g} {:g} {:g} re f", ((page.mCorner >> 16) & 0xFF) / 255.0,
+        ((page.mCorner >> 8) & 0xFF) / 255.0, (page.mCorner & 0xFF) / 255.0, page.mHeight / 2, page.mWidth / 2, page.mHeight / 2);
+    }
     if (page.mText) {
       content += std::format("\nBT 0 0 0 rg /F1 18 Tf 36 36 Td (Page {} of {}) Tj ET", i + 1, pages.size());
     }

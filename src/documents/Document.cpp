@@ -329,7 +329,10 @@ bool SameName(const std::wstring& a, const std::wstring& b) noexcept {
   return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
-std::expected<PageImage, std::string> DrawPdfPage(const PdfDocument& pdf, uint32_t index, uint32_t width, Canceller& canceller) {
+// `part`: only that part of the page, at the size the whole page gets
+// (a zoomed view, ADR-050); null: the whole page
+std::expected<PageImage, std::string> DrawPdfPage(
+  const PdfDocument& pdf, uint32_t index, uint32_t width, const PageRect* part, Canceller& canceller) {
   const auto page = pdf.GetPage(index);
   const auto size = page.Size();// its crop box, rotated, in 1/96 inch
   if (!(size.Width > 0 && size.Height > 0) || !std::isfinite(size.Width) || !std::isfinite(size.Height)) {
@@ -339,6 +342,10 @@ std::expected<PageImage, std::string> DrawPdfPage(const PdfDocument& pdf, uint32
   PdfPageRenderOptions options;
   options.DestinationWidth(draw.mWidth);
   options.DestinationHeight(draw.mHeight);
+  if (part) {
+    options.SourceRect({part->mLeft * size.Width, part->mTop * size.Height, (part->mRight - part->mLeft) * size.Width,
+      (part->mBottom - part->mTop) * size.Height});
+  }
   // Uncompressed in between: the fastest way to the pixels
   options.BitmapEncoderId(BitmapEncoder::BmpEncoderId());
   InMemoryRandomAccessStream drawn;
@@ -351,7 +358,35 @@ std::expected<PageImage, std::string> DrawPdfPage(const PdfDocument& pdf, uint32
 
 // ---- Images ------------------------------------------------------------------
 
-std::expected<PageImage, std::string> DrawImage(const fs::path& path, uint32_t width, Canceller& canceller) {
+// The part of a drawn image in `part` (fractions of it), copied out
+PageImage Cropped(const PageImage& whole, const PageRect& part) {
+  const auto x0 = std::min(whole.mWidth - 1, static_cast<uint32_t>(std::max(0.0f, part.mLeft) * whole.mWidth));
+  const auto y0 = std::min(whole.mHeight - 1, static_cast<uint32_t>(std::max(0.0f, part.mTop) * whole.mHeight));
+  const auto x1 = std::clamp(static_cast<uint32_t>(std::ceil(std::min(1.0f, part.mRight) * whole.mWidth)), x0 + 1, whole.mWidth);
+  const auto y1 = std::clamp(static_cast<uint32_t>(std::ceil(std::min(1.0f, part.mBottom) * whole.mHeight)), y0 + 1, whole.mHeight);
+  PageImage image;
+  image.mWidth = x1 - x0;
+  image.mHeight = y1 - y0;
+  image.mPixels.resize(static_cast<std::size_t>(image.mWidth) * image.mHeight * 4);
+  for (uint32_t y = 0; y < image.mHeight; ++y) {
+    std::memcpy(image.mPixels.data() + static_cast<std::size_t>(y) * image.mWidth * 4,
+      whole.mPixels.data() + (static_cast<std::size_t>(y0 + y) * whole.mWidth + x0) * 4, static_cast<std::size_t>(image.mWidth) * 4);
+  }
+  return image;
+}
+
+// `part`: decoded larger, so that part comes out about `width` wide (at
+// most MaxPageWidth for the whole image), then cropped (ADR-050)
+std::expected<PageImage, std::string> DrawImage(const fs::path& path, uint32_t width, const PageRect* part, Canceller& canceller) {
+  if (part) {
+    const float across = std::max(0.01f, part->mRight - part->mLeft);
+    const auto larger = static_cast<uint32_t>(std::min<float>(MaxPageWidth, std::ceil(static_cast<float>(width) / across)));
+    auto whole = DrawImage(path, std::max(width, larger), nullptr, canceller);
+    if (!whole) {
+      return whole;
+    }
+    return Cropped(*whole, *part);
+  }
   auto bytes = ReadWhole(path);
   if (!bytes) {
     return std::unexpected(bytes.error().mText);
@@ -595,6 +630,14 @@ std::expected<std::unique_ptr<Document>, Problem> Document::Open(const fs::path&
 }
 
 std::expected<PageImage, std::string> Document::Draw(uint32_t page, uint32_t width, Canceller& canceller) {
+  return DrawAny(page, width, nullptr, canceller);
+}
+
+std::expected<PageImage, std::string> Document::DrawPart(uint32_t page, uint32_t width, const PageRect& part, Canceller& canceller) {
+  return DrawAny(page, width, &part, canceller);
+}
+
+std::expected<PageImage, std::string> Document::DrawAny(uint32_t page, uint32_t width, const PageRect* part, Canceller& canceller) {
   auto& impl = *mImpl;
   if (page >= impl.mPageCount) {
     return std::unexpected(std::string {"There's no such page"});
@@ -607,7 +650,7 @@ std::expected<PageImage, std::string> Document::Draw(uint32_t page, uint32_t wid
   }
   try {
     if (entry.mKind == FileKind::Image) {
-      return DrawImage(entry.mPath, width, canceller);
+      return DrawImage(entry.mPath, width, part, canceller);
     }
     auto open = std::ranges::find(impl.mOpen, index, &Impl::Opened::mEntry);
     if (open == impl.mOpen.end()) {
@@ -631,7 +674,7 @@ std::expected<PageImage, std::string> Document::Draw(uint32_t page, uint32_t wid
     if (inFile >= pdf.PageCount()) {
       return std::unexpected(std::string {"There's no such page"});
     }
-    return DrawPdfPage(pdf, inFile, width, canceller);
+    return DrawPdfPage(pdf, inFile, width, part, canceller);
   } catch (const winrt::hresult_canceled&) {
     throw;
   } catch (const winrt::hresult_error& error) {
