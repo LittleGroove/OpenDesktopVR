@@ -20,7 +20,9 @@ It's free software under the GNU GPL, version 3.
   fingers, as on a tablet. Your place is kept, even when the file changes
   or files are added to the folder: it's shown again on the same page.
 - **Your hands:** tap, drag and scroll on panels; a virtual keyboard shows
-  when you tap into a text field.
+  when you tap into a text field. Emotes show your hand in the game even
+  with every panel closed: a thumbs up, the middle finger, pointing, the
+  peace sign.
 - **A quick menu in VR** for showing and hiding panels, moving them,
   recentering and switching profiles.
 - **Keybinds** on the keyboard or a game controller (HOTAS included), and
