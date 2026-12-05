@@ -23,6 +23,12 @@ enum class Pose {
   Flat,
   Fist,
   Relaxed,
+  // Emotes (ADR-051): only the middle finger out; a fist with the thumb
+  // straight out from the hand (up, with ThumbsUpBasis); a fist with the
+  // thumb tucked across the fingers
+  MiddleFinger,
+  ThumbsUp,
+  FistThumbTucked,
 };
 
 struct FingerAngles {
@@ -47,7 +53,11 @@ inline std::array<FingerAngles, 4> AnglesFor(Pose pose) {
     case Pose::Flat:
       return {straight, straight, straight, straight};
     case Pose::Fist:
+    case Pose::ThumbsUp:
+    case Pose::FistThumbTucked:
       return {fist, fist, fist, fist};
+    case Pose::MiddleFinger:
+      return {curled, straight, curled, curled};
     case Pose::Relaxed:
       return {relaxed, relaxed, relaxed, relaxed};
   }
@@ -69,6 +79,9 @@ inline const HandBasis PokeBasis {{-1, 0, 0}, {0, 0, -1}, {0, 1, 0}};
 inline const HandBasis SidewaysBasis {{0, 0, 1}, {-1, 0, 0}, {0, 1, 0}};
 // Left hand, fingers pointing forward (-Z), palm down
 inline const HandBasis LeftPokeBasis {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}};
+// Right hand, knuckles forward (-Z), thumb side up, palm facing left: a
+// thumbs up with Pose::ThumbsUp
+inline const HandBasis ThumbsUpBasis {{0, 1, 0}, {0, 0, -1}, {1, 0, 0}};
 
 // Builds a hand with its index fingertip at `indexTipTarget`
 inline HandJoints
@@ -82,9 +95,22 @@ MakeHand(Pose pose, const HandBasis& basis, const Vector3& indexTipTarget) {
   set(Joint::Wrist, {0, 0, 0}, 0.018f);
   set(Joint::Palm, {0, 0.05f, 0}, 0.02f);
   set(Joint::ThumbMetacarpal, {0.025f, 0.02f, -0.01f}, 0.016f);
-  set(Joint::ThumbProximal, {0.045f, 0.045f, -0.015f}, 0.0115f);
-  set(Joint::ThumbDistal, {0.06f, 0.07f, -0.015f}, 0.0095f);
-  set(Joint::ThumbTip, {0.07f, 0.09f, -0.015f}, 0.0085f);
+  if (pose == Pose::ThumbsUp) {
+    // Straight out from the hand (+X), its joints bent about 26 degrees in
+    // all
+    set(Joint::ThumbProximal, {0.05f, 0.035f, -0.01f}, 0.0115f);
+    set(Joint::ThumbDistal, {0.08f, 0.04f, -0.01f}, 0.0095f);
+    set(Joint::ThumbTip, {0.105f, 0.042f, -0.01f}, 0.0085f);
+  } else if (pose == Pose::FistThumbTucked) {
+    // Across the curled fingers, toward the palm: bent about 90 degrees
+    set(Joint::ThumbProximal, {0.04f, 0.045f, -0.025f}, 0.0115f);
+    set(Joint::ThumbDistal, {0.03f, 0.065f, -0.045f}, 0.0095f);
+    set(Joint::ThumbTip, {0.012f, 0.07f, -0.055f}, 0.0085f);
+  } else {
+    set(Joint::ThumbProximal, {0.045f, 0.045f, -0.015f}, 0.0115f);
+    set(Joint::ThumbDistal, {0.06f, 0.07f, -0.015f}, 0.0095f);
+    set(Joint::ThumbTip, {0.07f, 0.09f, -0.015f}, 0.0085f);
+  }
 
   struct FingerLayout {
     Joint mMetacarpal;

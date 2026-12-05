@@ -183,6 +183,18 @@ struct Settings {
   float mPointOthersMinCurl {0.55f};
   float mPointOthersReleaseCurl {0.40f};
 
+  // Emotes (ADR-051): the middle finger and the two curled fingers beside
+  // it use the pointing values. Thumbs up: its two joints bent this much at
+  // most in all (1 = 90 degrees)...
+  float mThumbMaxCurl {0.67f};
+  float mThumbReleaseCurl {0.80f};
+  // ... and the thumb, from its middle joint to its tip, within this angle
+  // of straight up, as a cosine (0.71 is 45 degrees; 0.57 about 55)
+  float mThumbUpMinCosine {0.71f};
+  float mThumbUpReleaseCosine {0.57f};
+  // An emote shows the hand once held mArmDelay, as pointing does (the
+  // author, 2026-12-04), and hides mDisarmDelay after the pose is lost
+
   // Scrolling starts once the fingertips have moved this far while
   // touching...
   float mScrollStartDistance {0.004f};
@@ -214,6 +226,9 @@ struct FingerCurls {
   float mMiddle {};
   float mRing {};
   float mLittle {};
+  // The thumb's two joints (ADR-051): 0 = straight, 1 = bent 90 degrees in
+  // all
+  float mThumb {};
 };
 
 [[nodiscard]]
@@ -281,14 +296,48 @@ struct CursorUpdate {
   constexpr bool operator==(const CursorUpdate&) const noexcept = default;
 };
 
-// Hand poses that enable interaction
-enum class Gesture : uint8_t {
+// The hand poses the engine knows, one entry per hand shape (ADR-051: "so
+// we dont double up on hand configurations"). Each is a gesture (it lets the
+// hand interact), an emote (it shows the hand, even with every panel
+// closed), or both: see PoseTraits
+enum class HandPose : uint8_t {
   None,
-  // Index finger out: tap to click
+  // Index finger out (middle and ring curled): tap to click
   Point,
-  // Index and middle fingers out: touch and drag to scroll
-  Scroll,
+  // Index and middle fingers out (ring curled): touch and drag to scroll;
+  // the peace sign
+  TwoFingers,
+  // Only the middle finger out (index and ring curled)
+  MiddleFinger,
+  // Index, middle and ring curled; the thumb straight and pointing up
+  ThumbsUp,
 };
+
+struct PoseTraits {
+  // It lets the hand interact (arms it)
+  bool mGesture {false};
+  // It shows the hand, even with every panel closed
+  bool mEmote {false};
+  // For the log
+  const char* mName {"none"};
+};
+
+[[nodiscard]]
+constexpr PoseTraits TraitsOf(HandPose pose) noexcept {
+  switch (pose) {
+    case HandPose::None:
+      return {};
+    case HandPose::Point:
+      return {.mGesture = true, .mEmote = true, .mName = "pointing"};
+    case HandPose::TwoFingers:
+      return {.mGesture = true, .mEmote = true, .mName = "two fingers"};
+    case HandPose::MiddleFinger:
+      return {.mGesture = false, .mEmote = true, .mName = "middle finger"};
+    case HandPose::ThumbsUp:
+      return {.mGesture = false, .mEmote = true, .mName = "thumbs up"};
+  }
+  return {};
+}
 
 // At most 3 per frame: ending a click, leaving the previous panel, then the
 // current state
@@ -333,9 +382,13 @@ enum class Phase : uint8_t {
 struct HandDiagnostics {
   bool mIsTracked {false};
   FingerCurls mCurls {};
-  // The pose this frame, and the one that's enabled interaction
-  Gesture mGesture {Gesture::None};
-  Gesture mArmedGesture {Gesture::None};
+  // The pose this frame (any, ADR-051); the gesture among it (or None), and
+  // the gesture that's enabled interaction
+  HandPose mPose {HandPose::None};
+  HandPose mGesture {HandPose::None};
+  HandPose mArmedGesture {HandPose::None};
+  // The emote showing the hand (None if none)
+  HandPose mEmote {HandPose::None};
   bool mIsPointing {false};
   bool mIsArmed {false};
   Phase mPhase {Phase::Idle};
@@ -410,22 +463,44 @@ class Tracker final {
     mSettings.mTouchOffsetUp = std::isfinite(meters) ? meters : 0.0f;
   }
 
+  // What shows the hand (ADR-051), from the host's settings and panels
+  struct Shown {
+    // "Show my hand while pointing": an armed gesture or a touch
+    bool mGestures {true};
+    // "Show emotes": an emote-only pose; with no panel shown, a gesture's
+    // emote too (pointing and the peace sign)
+    bool mEmotes {true};
+    // Any panel is shown (its kind, or whether it takes input, doesn't
+    // matter): a gesture's emote then follows mGestures
+    bool mAnyPanel {true};
+  };
+  void SetShown(const Shown& shown) noexcept {
+    mShown = shown;
+  }
+
  private:
   struct HandState {
     // The pose this frame (with hysteresis), and since when
-    Gesture mGesture {Gesture::None};
+    HandPose mPose {HandPose::None};
+    std::optional<double> mPoseSince;
+    // ... the same if it's a gesture (else None), and since when
+    HandPose mGesture {HandPose::None};
     std::optional<double> mGestureSince;
+    // The emote showing the hand (ADR-051), and since when its pose hasn't
+    // been held
+    HandPose mEmote {HandPose::None};
+    std::optional<double> mNotEmoteSince;
     // The pose that has enabled interaction, and since when it hasn't
     // been held
-    Gesture mArmedGesture {Gesture::None};
+    HandPose mArmedGesture {HandPose::None};
     std::optional<double> mNotArmedGestureSince;
     // mArmedGesture != None
     bool mIsArmed {false};
     // The pose when the current touch started
-    Gesture mTouchGesture {Gesture::None};
+    HandPose mTouchGesture {HandPose::None};
     // Which point is tracked: the index fingertip, or between the index and
     // middle fingertips
-    Gesture mContactPointFor {Gesture::None};
+    HandPose mContactPointFor {HandPose::None};
 
     // Scrolling
     float mScrollV {};
@@ -494,6 +569,7 @@ class Tracker final {
   };
 
   Settings mSettings;
+  Shown mShown {};
   std::array<HandState, HandCount> mHands {};
   std::optional<double> mLastUpdate;
   std::optional<CursorUpdate> mLastSent;

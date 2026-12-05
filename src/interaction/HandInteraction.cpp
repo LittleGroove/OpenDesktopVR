@@ -39,6 +39,23 @@ float Curl(const HandJoints& hand, Joint metacarpal) {
   return std::clamp(total / std::numbers::pi_v<float>, 0.0f, 1.0f);
 }
 
+// The thumb's two joint bends (ADR-051), scaled so that 90 degrees is 1
+float ThumbCurl(const HandJoints& hand) {
+  const auto at = [&](Joint joint) -> const Vector3& { return hand.mJoints[static_cast<std::size_t>(joint)].mPosition; };
+  const float total = BendRadians(at(Joint::ThumbMetacarpal), at(Joint::ThumbProximal), at(Joint::ThumbDistal))
+    + BendRadians(at(Joint::ThumbProximal), at(Joint::ThumbDistal), at(Joint::ThumbTip));
+  return std::clamp(total / (std::numbers::pi_v<float> / 2), 0.0f, 1.0f);
+}
+
+// How straight up the thumb points, from its middle joint to its tip:
+// LOCAL space is gravity-aligned, +Y up (OpenXR's reference spaces)
+float ThumbUpCosine(const HandJoints& hand) {
+  const Vector3 along = hand.mJoints[static_cast<std::size_t>(Joint::ThumbTip)].mPosition
+    - hand.mJoints[static_cast<std::size_t>(Joint::ThumbProximal)].mPosition;
+  const float length = along.Length();
+  return length < 1e-5f ? 0.0f : along.y / length;
+}
+
 float SmoothingFactor(float cutoffHz, float dt) {
   const float tau = 1.0f / (2.0f * std::numbers::pi_v<float> * cutoffHz);
   return 1.0f / (1.0f + (tau / dt));
@@ -64,6 +81,7 @@ FingerCurls GetFingerCurls(const HandJoints& hand) {
     .mMiddle = Curl(hand, Joint::MiddleMetacarpal),
     .mRing = Curl(hand, Joint::RingMetacarpal),
     .mLittle = Curl(hand, Joint::LittleMetacarpal),
+    .mThumb = ThumbCurl(hand),
   };
 }
 
@@ -289,7 +307,7 @@ FrameResult Tracker::Update(
     const bool touching = hand.mPhase == Phase::Touching;
     // Scrolling never presses a button, and keeps the pointer where the
     // fingers first touched, like a trackpad
-    const bool scrolling = touching && hand.mTouchGesture == Gesture::Scroll;
+    const bool scrolling = touching && hand.mTouchGesture == HandPose::TwoFingers;
     const auto uv = (touching && (scrolling || !hand.mIsDragging))
       ? hand.mTouchUV
       : hand.mUV;
@@ -310,7 +328,7 @@ FrameResult Tracker::Update(
       .mWheel = std::exchange(hand.mPendingWheel, 0),
       .mScrollU = std::exchange(hand.mPendingPan.x, 0.0f),
       .mScrollV = std::exchange(hand.mPendingPan.y, 0.0f),
-      .mTwoFingers = touching && hand.mTouchGesture == Gesture::Scroll,
+      .mTwoFingers = touching && hand.mTouchGesture == HandPose::TwoFingers,
     };
     // Never send a position that isn't a
     // number (the app can't read it, which could leave a click held down);
@@ -428,12 +446,16 @@ void Tracker::UpdateHand(
   diag.mIsTracked = joints.mIsTracked;
   if (!joints.mIsTracked) {
     // Releases any touch: the cursor logic will send 'not near'
-    hand.mGesture = Gesture::None;
+    hand.mPose = HandPose::None;
+    hand.mPoseSince.reset();
+    hand.mGesture = HandPose::None;
     hand.mGestureSince.reset();
-    hand.mArmedGesture = Gesture::None;
+    hand.mEmote = HandPose::None;
+    hand.mNotEmoteSince.reset();
+    hand.mArmedGesture = HandPose::None;
     hand.mNotArmedGestureSince.reset();
     hand.mIsArmed = false;
-    hand.mContactPointFor = Gesture::None;
+    hand.mContactPointFor = HandPose::None;
     hand.mIsScrolling = false;
     hand.mPendingWheel = 0;
     hand.mIsPanning = false;
@@ -469,7 +491,7 @@ void Tracker::UpdateHand(
          && curls.mMiddle >= s.mPointOthersMinCurl
          && curls.mRing >= s.mPointOthersMinCurl);
   };
-  const auto isScroll = [&](bool holding) {
+  const auto isTwoFingers = [&](bool holding) {
     return holding
       ? (curls.mIndex <= s.mPointIndexReleaseCurl
          && curls.mMiddle <= s.mPointIndexReleaseCurl
@@ -478,16 +500,64 @@ void Tracker::UpdateHand(
          && curls.mMiddle <= s.mPointIndexMaxCurl
          && curls.mRing >= s.mPointOthersMinCurl);
   };
-  Gesture gesture = Gesture::None;
-  if (hand.mGesture == Gesture::Point && isPoint(true)) {
-    gesture = Gesture::Point;
-  } else if (hand.mGesture == Gesture::Scroll && isScroll(true)) {
-    gesture = Gesture::Scroll;
-  } else if (isPoint(false)) {
-    gesture = Gesture::Point;
-  } else if (isScroll(false)) {
-    gesture = Gesture::Scroll;
+  // Emotes (ADR-051): the middle finger out "in the same way that the index
+  // is extended" for pointing, with the pointing values
+  const auto isMiddleFinger = [&](bool holding) {
+    return holding
+      ? (curls.mMiddle <= s.mPointIndexReleaseCurl
+         && curls.mIndex >= s.mPointOthersReleaseCurl
+         && curls.mRing >= s.mPointOthersReleaseCurl)
+      : (curls.mMiddle <= s.mPointIndexMaxCurl
+         && curls.mIndex >= s.mPointOthersMinCurl
+         && curls.mRing >= s.mPointOthersMinCurl);
+  };
+  const auto isThumbsUp = [&](bool holding) {
+    const float up = ThumbUpCosine(joints);
+    return holding
+      ? (curls.mIndex >= s.mPointOthersReleaseCurl
+         && curls.mMiddle >= s.mPointOthersReleaseCurl
+         && curls.mRing >= s.mPointOthersReleaseCurl
+         && curls.mThumb <= s.mThumbReleaseCurl
+         && up >= s.mThumbUpReleaseCosine)
+      : (curls.mIndex >= s.mPointOthersMinCurl
+         && curls.mMiddle >= s.mPointOthersMinCurl
+         && curls.mRing >= s.mPointOthersMinCurl
+         && curls.mThumb <= s.mThumbMaxCurl
+         && up >= s.mThumbUpMinCosine);
+  };
+  const auto is = [&](HandPose candidate, bool holding) {
+    switch (candidate) {
+      case HandPose::Point:
+        return isPoint(holding);
+      case HandPose::TwoFingers:
+        return isTwoFingers(holding);
+      case HandPose::MiddleFinger:
+        return isMiddleFinger(holding);
+      case HandPose::ThumbsUp:
+        return isThumbsUp(holding);
+      case HandPose::None:
+        break;
+    }
+    return false;
+  };
+  // The pose already held keeps the looser values; otherwise the first
+  // that matches (their shapes don't overlap)
+  HandPose pose = HandPose::None;
+  if (hand.mPose != HandPose::None && is(hand.mPose, true)) {
+    pose = hand.mPose;
+  } else {
+    for (const auto candidate: {HandPose::Point, HandPose::TwoFingers, HandPose::MiddleFinger, HandPose::ThumbsUp}) {
+      if (is(candidate, false)) {
+        pose = candidate;
+        break;
+      }
+    }
   }
+  if (pose != hand.mPose) {
+    hand.mPose = pose;
+    hand.mPoseSince = now;
+  }
+  const HandPose gesture = TraitsOf(pose).mGesture ? pose : HandPose::None;
   if (gesture != hand.mGesture) {
     hand.mGesture = gesture;
     hand.mGestureSince = now;
@@ -495,37 +565,55 @@ void Tracker::UpdateHand(
 
   // 2. A pose enables interaction ('arms') once it has been held briefly. A
   // touch that has started always finishes, even if the pose changes.
-  if (hand.mGesture != Gesture::None && hand.mGesture == hand.mArmedGesture) {
+  if (hand.mGesture != HandPose::None && hand.mGesture == hand.mArmedGesture) {
     hand.mNotArmedGestureSince.reset();
   } else if (
-    hand.mGesture != Gesture::None && hand.mPhase != Phase::Touching
+    hand.mGesture != HandPose::None && hand.mPhase != Phase::Touching
     && now - *hand.mGestureSince >= s.mArmDelay) {
     // A pose (possibly a different one) has been held long enough
     hand.mArmedGesture = hand.mGesture;
     hand.mNotArmedGestureSince.reset();
-  } else if (hand.mArmedGesture != Gesture::None) {
+  } else if (hand.mArmedGesture != HandPose::None) {
     if (!hand.mNotArmedGestureSince) {
       hand.mNotArmedGestureSince = now;
     }
     if (
       hand.mPhase != Phase::Touching
       && now - *hand.mNotArmedGestureSince >= s.mDisarmDelay) {
-      hand.mArmedGesture = Gesture::None;
+      hand.mArmedGesture = HandPose::None;
       hand.mNotArmedGestureSince.reset();
     }
   }
-  hand.mIsArmed = (hand.mArmedGesture != Gesture::None);
+  hand.mIsArmed = (hand.mArmedGesture != HandPose::None);
+
+  // 2b. Emotes (ADR-051) show the hand, panels or not, once held as long as
+  // a gesture takes to arm, and hide as a gesture disarms. They never arm
+  // anything
+  if (const auto traits = TraitsOf(hand.mPose); traits.mEmote && hand.mPose == hand.mEmote) {
+    hand.mNotEmoteSince.reset();
+  } else if (traits.mEmote && now - *hand.mPoseSince >= s.mArmDelay) {
+    hand.mEmote = hand.mPose;
+    hand.mNotEmoteSince.reset();
+  } else if (hand.mEmote != HandPose::None) {
+    if (!hand.mNotEmoteSince) {
+      hand.mNotEmoteSince = now;
+    }
+    if (now - *hand.mNotEmoteSince >= s.mDisarmDelay) {
+      hand.mEmote = HandPose::None;
+      hand.mNotEmoteSince.reset();
+    }
+  }
 
   // 3. The contact point: the index fingertip for tapping, or between the
   // index and middle fingertips for scrolling. If it changes, it jumps by
   // about 1cm, so don't smooth across that.
-  const Gesture contactFor = (hand.mPhase == Phase::Touching)
+  const HandPose contactFor = (hand.mPhase == Phase::Touching)
     ? hand.mTouchGesture
     : hand.mArmedGesture;
-  const Gesture contactPoint
-    = (contactFor == Gesture::Scroll) ? Gesture::Scroll : Gesture::Point;
+  const HandPose contactPoint
+    = (contactFor == HandPose::TwoFingers) ? HandPose::TwoFingers : HandPose::Point;
   if (contactPoint != hand.mContactPointFor) {
-    if (hand.mContactPointFor != Gesture::None) {
+    if (hand.mContactPointFor != HandPose::None) {
       hand.mCursorFilter.Reset();
       hand.mTouchFilter.Reset();
       hand.mDepthFilter.Reset();
@@ -535,7 +623,7 @@ void Tracker::UpdateHand(
     }
     hand.mContactPointFor = contactPoint;
   }
-  const bool twoFingers = (contactPoint == Gesture::Scroll);
+  const bool twoFingers = (contactPoint == HandPose::TwoFingers);
 
   // Smoothed three ways:
   // - very lightly, for when taps start and end ('depth')
@@ -753,7 +841,7 @@ void Tracker::UpdateHand(
         enterIdle();
       }
     } else {
-      if (hand.mTouchGesture == Gesture::Scroll) {
+      if (hand.mTouchGesture == HandPose::TwoFingers) {
         // Natural scrolling: the content follows the fingers. Movement while
         // pulling back to let go doesn't count.
         const float moved = pullingBack
@@ -895,7 +983,7 @@ void Tracker::UpdateHand(
         hand.mRetractSpeed = 0;
         hand.mDragStartTime = now;
         hand.mDragOffset = {};
-        if (hand.mTouchGesture == Gesture::Scroll) {
+        if (hand.mTouchGesture == HandPose::TwoFingers) {
           // Scrolling is a drag from the start, so drifting doesn't end it
           hand.mIsDragging = true;
           hand.mIsScrolling = false;
@@ -939,11 +1027,18 @@ void Tracker::UpdateHand(
     hand.mPreviousPanelID.reset();
   }
 
-  fade(hand.mIsArmed || hand.mPhase == Phase::Touching);
+  // Which settings show the hand: a gesture's emote (pointing, the peace
+  // sign) is "Show emotes" only with no panel shown, as then it can't be
+  // pointing at anything
+  const bool emoteShown = hand.mEmote != HandPose::None && mShown.mEmotes
+    && (!TraitsOf(hand.mEmote).mGesture || !mShown.mAnyPanel);
+  fade((mShown.mGestures && (hand.mIsArmed || hand.mPhase == Phase::Touching)) || emoteShown);
 
+  diag.mPose = hand.mPose;
   diag.mGesture = hand.mGesture;
   diag.mArmedGesture = hand.mArmedGesture;
-  diag.mIsPointing = (hand.mGesture != Gesture::None);
+  diag.mEmote = hand.mEmote;
+  diag.mIsPointing = (hand.mGesture != HandPose::None);
   diag.mIsArmed = hand.mIsArmed;
   diag.mPhase = hand.mPhase;
   diag.mAimCosine = aimCosine;

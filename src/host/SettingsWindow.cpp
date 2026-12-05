@@ -1560,6 +1560,10 @@ void SettingsWindow::HandsPage() {
   ImGui::BeginDisabled(!hands.mEnabled);
   ImGui::Checkbox("Show my hand while pointing", &hands.mShowWhilePointing);
   Help("A see-through hand appears while you point, so you can see where you'll touch.");
+  ImGui::Checkbox("Show emotes", &hands.mShowEmotes);
+  Help(
+    "Thumbs up and the middle finger show your hand, panels or not. With every panel closed, pointing and the peace "
+    "sign show it too.");
   ImGui::SliderFloat("Move taps up", &hands.mTapOffsetUpMillimeters, -HandSettings::MaxTapOffsetMillimeters,
     HandSettings::MaxTapOffsetMillimeters, "%.0f mm", Clamp);
   Help("If your taps land below where you aim, move them up. Below zero moves them down.");

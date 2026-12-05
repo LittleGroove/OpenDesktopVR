@@ -304,6 +304,69 @@ int main() {
     Check(sink.Presses() == std::pair {1, 1}, "still one tap");
   });
 
+  // M9 (ADR-051): emotes show the hand with every panel closed, so the
+  // layer is asked for samples without panels too; not with the hand hidden
+  Scenario("Emotes: with no panels, the middle finger shows the hand; the layer samples without panels (XR-22)", [] {
+    FakeChannel channel;
+    RecordingSink sink;
+    HandService service {channel, [] { return std::make_shared<const TouchPanels>(); }, &sink};
+    service.SetSettings({});
+    service.Start();
+    Feeder feed {channel, service};
+    feed.Path(0.6, [](float) { return RightHand(Pose::MiddleFinger, 0, 0, 0.15f); });
+    service.Stop();
+    Check(channel.AnyState([](const auto& s) {
+      return s.mVisibility[1] > 0.9f && (s.mFlags & SharedAbi::HandFlags::WantsSamples) && (s.mFlags & SharedAbi::HandFlags::Emotes);
+    }), "the right hand shown, and samples wanted with no panels");
+    Check(sink.Presses() == std::pair {0, 0}, "nothing pressed");
+  });
+
+  Scenario("\"Show emotes\" off: no hand for an emote, and no samples without panels", [] {
+    FakeChannel channel;
+    RecordingSink sink;
+    HandService service {channel, [] { return std::make_shared<const TouchPanels>(); }, &sink};
+    service.SetSettings({.mShowEmotes = false});
+    service.Start();
+    Feeder feed {channel, service};
+    feed.Path(0.6, [](float) { return RightHand(Pose::MiddleFinger, 0, 0, 0.15f); });
+    service.Stop();
+    Check(!channel.AnyState([](const auto& s) { return s.mVisibility[1] > 0; }), "never shown");
+    Check(channel.AnyState([](const auto& s) { return (s.mFlags & SharedAbi::HandFlags::WantsSamples) && !(s.mFlags & SharedAbi::HandFlags::Emotes); }),
+      "samples wanted with panels only");
+  });
+
+  // Pointing is a gesture and an emote: with a panel shown it follows "Show
+  // my hand while pointing"; with none, "Show emotes" (ADR-051)
+  Scenario("\"Show my hand while pointing\" off, emotes on: pointing shows with no panels, not beside one", [] {
+    const auto pointShown = [](bool panel) {
+      FakeChannel channel;
+      RecordingSink sink;
+      HandService service {
+        channel, [panel] { return panel ? OnePanel() : std::make_shared<const TouchPanels>(); }, &sink};
+      service.SetSettings({.mShowWhilePointing = false});
+      service.Start();
+      Feeder feed {channel, service};
+      feed.Path(0.6, [](float) { return RightHand(Pose::Point, 0, 0, 0.15f); });
+      service.Stop();
+      return channel.AnyState([](const auto& s) { return s.mVisibility[1] > 0.9f; });
+    };
+    Check(pointShown(false), "no panel shown: pointing is an emote, and shows the hand");
+    Check(!pointShown(true), "a panel shown: pointing follows \"Show my hand while pointing\", off");
+  });
+
+  Scenario("Emotes on, a panel shown: the middle finger shows the hand; pointing off doesn't hide it", [] {
+    FakeChannel channel;
+    RecordingSink sink;
+    HandService service {channel, [] { return OnePanel(); }, &sink};
+    service.SetSettings({.mShowWhilePointing = false});
+    service.Start();
+    Feeder feed {channel, service};
+    feed.Path(0.6, [](float) { return RightHand(Pose::MiddleFinger, 0, 0, 0.15f); });
+    service.Stop();
+    Check(channel.AnyState([](const auto& s) { return s.mVisibility[1] > 0.9f; }), "shown");
+    Check(sink.Presses() == std::pair {0, 0}, "nothing pressed");
+  });
+
   // Touch, hold, drag sideways 3 cm: dragging
   const auto startDrag = [](Feeder& feed) {
     feed.Path(0.3, [](float) { return RightHand(Pose::Point, 0, 0, 0.08f); });
@@ -639,11 +702,13 @@ int main() {
   Scenario("Hand settings in settings.json: defaults, round trip, odd values (ST-4, ST-5)", [] {
     using JsonUtil::Json;
     const auto defaults = HandConfig::Read(Json::object());
-    Check(defaults == HandSettings {}, "missing: the defaults (on, shown while pointing, no offset, natural scroll)");
+    Check(defaults == HandSettings {}, "missing: the defaults (on, shown while pointing, emotes shown, no offset, natural scroll)");
+    Check(defaults.mShowEmotes, "emotes are on by default (ADR-051)");
     Json settings = Json::object();
     settings["hands"] = Json::object();
     settings["hands"]["future"] = 3;
-    const HandSettings changed {.mEnabled = false, .mShowWhilePointing = false, .mTapOffsetUpMillimeters = 4.5f, .mReverseScroll = true};
+    const HandSettings changed {
+      .mEnabled = false, .mShowWhilePointing = false, .mShowEmotes = false, .mTapOffsetUpMillimeters = 4.5f, .mReverseScroll = true};
     HandConfig::Write(settings, changed);
     Check(HandConfig::Read(settings) == changed, "written, then read back the same");
     Check(settings["hands"]["future"] == 3, "a key this version doesn't know survives");

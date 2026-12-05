@@ -205,6 +205,8 @@ static_assert(sizeof(TrackingRing) == 64 + TrackingSlots * sizeof(TrackingSample
 namespace HandFlags {
 // The host wants tracking samples (hands are on in its settings)
 inline constexpr uint32_t WantsSamples = 1u << 0;
+// ... and with no panels composed too, so emotes show (ADR-051)
+inline constexpr uint32_t Emotes = 1u << 1;
 }// namespace HandFlags
 
 // Written by the host's hand thread, read by the layer (doc 03 "Host to

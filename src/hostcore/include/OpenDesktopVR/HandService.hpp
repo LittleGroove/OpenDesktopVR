@@ -43,6 +43,9 @@ struct HandSettings {
   bool mEnabled {true};
   // "Show my hand while pointing" (doc 05 "Hand visual")
   bool mShowWhilePointing {true};
+  // "Show emotes" (M9, ADR-051): hand poses that show the hand, even with
+  // every panel closed
+  bool mShowEmotes {true};
   // Moves taps up the panel by this much, for a personal offset (doc 05)
   float mTapOffsetUpMillimeters {0};
   // "Reverse two-finger scrolling": natural (content follows the fingers)
