@@ -103,6 +103,8 @@ struct Options {
   int mFenceDelayMs {0};
   bool mAllowWarp {false};
   bool mStaticPanels {false};
+  // Tests (M9, ADR-051): the test panels all hidden, for emotes with no panel
+  bool mHiddenPanels {false};
   bool mResizingPanels {false};
   bool mTestLook {false};
   bool mOverlappingPanels {false};
@@ -149,6 +151,8 @@ Options ParseOptions() {
       options.mTestWindowTitles.emplace_back(argv[++i]);
     } else if (arg == L"--static-panels") {
       options.mStaticPanels = true;
+    } else if (arg == L"--hidden-panels") {
+      options.mHiddenPanels = true;
     } else if (arg == L"--resizing-panels") {
       options.mResizingPanels = true;
     } else if (arg == L"--test-look") {
@@ -398,6 +402,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       still.mBrightness = 0.5f;
       still.mTintEnabled = true;
       still.mTintColor = 0xFF0000;
+    }
+    if (options.mHiddenPanels && options.mTestInstance) {
+      if (testPanels.empty()) {
+        testPanels = Host::DefaultTestPanels();
+      }
+      for (auto& panel: testPanels) {
+        panel.mEnabled = false;
+      }
     }
     // A test instance keeps its panels in memory, unless it has a data
     // folder of its own (OPENDESKTOPVR_DATA_FOLDER: settings-migration-test)
