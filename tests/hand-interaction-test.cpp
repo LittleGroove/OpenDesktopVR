@@ -958,6 +958,154 @@ int main() {
       "every cursor position sent is a number");
   });
 
+  // M9 (ADR-051): one catalog of hand poses; emotes show the hand with no
+  // panels at all, and emote-only poses never interact
+  Scenario("Emotes: the thumb and the new poses are measured", [] {
+    const auto up = GetFingerCurls(MakeHand(Pose::ThumbsUp, ThumbsUpBasis, {}));
+    Check(up.mThumb < 0.4f, std::format("a thumbs up's thumb is straight ({:.2f})", up.mThumb));
+    Check(up.mIndex > 0.9f && up.mMiddle > 0.9f && up.mRing > 0.9f, "... and its fingers curled");
+    const auto tucked = GetFingerCurls(MakeHand(Pose::FistThumbTucked, ThumbsUpBasis, {}));
+    Check(tucked.mThumb > 0.9f, std::format("a tucked thumb is bent ({:.2f})", tucked.mThumb));
+    const auto middle = GetFingerCurls(MakeHand(Pose::MiddleFinger, PokeBasis, {}));
+    Check(middle.mMiddle < 0.2f && middle.mIndex > 0.9f && middle.mRing > 0.9f,
+      std::format("the middle finger: middle straight ({:.2f}), index and ring curled", middle.mMiddle));
+    Check(TraitsOf(HandPose::Point).mGesture && TraitsOf(HandPose::Point).mEmote, "pointing is a gesture and an emote");
+    Check(TraitsOf(HandPose::TwoFingers).mGesture && TraitsOf(HandPose::TwoFingers).mEmote, "two fingers (the peace sign) is both");
+    Check(!TraitsOf(HandPose::MiddleFinger).mGesture && TraitsOf(HandPose::MiddleFinger).mEmote, "the middle finger is an emote only");
+    Check(!TraitsOf(HandPose::ThumbsUp).mGesture && TraitsOf(HandPose::ThumbsUp).mEmote, "thumbs up is an emote only");
+  });
+
+  Scenario("Emotes show the hand with no panels; other shapes don't", [] {
+    const Vector3 at {0.1f, 1.0f, -0.35f};
+    // Holds a pose with no panels; the right hand's visibility at the end,
+    // and the most seen in the first `early` seconds
+    struct Held {
+      float mEnd {0};
+      float mEarly {0};
+      FrameResult mLast;
+      int mUpdates {0};
+    };
+    const auto hold = [&](Tracker& tracker, double& now, Pose pose, const HandBasis& basis, double seconds, double early) {
+      Held held;
+      for (double t = 0; t < seconds; t += FrameTime) {
+        held.mLast = tracker.Update(now, {HandJoints {}, MakeHand(pose, basis, at)}, {}, Viewer);
+        held.mUpdates += static_cast<int>(held.mLast.mCursorUpdates.size());
+        if (t < early) {
+          held.mEarly = std::max(held.mEarly, held.mLast.mHandVisibility[1]);
+        }
+        now += FrameTime;
+      }
+      held.mEnd = held.mLast.mHandVisibility[1];
+      return held;
+    };
+    const auto fresh = [&](Pose pose, const HandBasis& basis, double seconds, double early = 0) {
+      Tracker tracker;
+      double now = 100;
+      return hold(tracker, now, pose, basis, seconds, early);
+    };
+
+    const auto point = fresh(Pose::Point, PokeBasis, 0.5);
+    Check(point.mEnd > 0.99f, std::format("pointing shows the hand with no panels ({:.2f})", point.mEnd));
+    Check(point.mLast.mDiagnostics[1].mEmote == HandPose::Point, "... as the pointing emote");
+    const auto two = fresh(Pose::TwoFingers, PokeBasis, 0.5);
+    Check(two.mEnd > 0.99f && two.mLast.mDiagnostics[1].mEmote == HandPose::TwoFingers, "the peace sign shows the hand with no panels");
+
+    const auto middle = fresh(Pose::MiddleFinger, PokeBasis, 0.6, 0.07);
+    Check(middle.mEnd > 0.99f, std::format("the middle finger shows the hand ({:.2f})", middle.mEnd));
+    Check(middle.mEarly == 0, std::format("... once held 0.08 s, as pointing arms ({:.2f} before)", middle.mEarly));
+    Check(middle.mLast.mDiagnostics[1].mEmote == HandPose::MiddleFinger && middle.mLast.mDiagnostics[1].mPose == HandPose::MiddleFinger,
+      "... as the middle finger emote");
+    Check(middle.mLast.mDiagnostics[1].mArmedGesture == HandPose::None && !middle.mLast.mDiagnostics[1].mIsArmed,
+      "... which arms nothing");
+
+    const auto thumbs = fresh(Pose::ThumbsUp, ThumbsUpBasis, 0.6, 0.07);
+    Check(thumbs.mEnd > 0.99f && thumbs.mEarly == 0, std::format("thumbs up shows the hand after 0.08 s ({:.2f})", thumbs.mEnd));
+    Check(thumbs.mLast.mDiagnostics[1].mEmote == HandPose::ThumbsUp, "... as the thumbs up emote");
+
+    Check(fresh(Pose::ThumbsUp, PokeBasis, 0.6).mEnd == 0, "a straight thumb pointing sideways doesn't show");
+    Check(fresh(Pose::FistThumbTucked, ThumbsUpBasis, 0.6).mEnd == 0, "a fist with its thumb tucked doesn't show");
+    Check(fresh(Pose::Fist, PokeBasis, 0.6).mEnd == 0, "a fist doesn't show");
+    Check(fresh(Pose::Flat, PokeBasis, 0.6).mEnd == 0, "a flat hand doesn't show");
+    Check(fresh(Pose::Relaxed, PokeBasis, 0.6).mEnd == 0, "a relaxed hand doesn't show");
+
+    {
+      Tracker tracker;
+      double now = 100;
+      (void)hold(tracker, now, Pose::MiddleFinger, PokeBasis, 0.6, 0);
+      const auto after = hold(tracker, now, Pose::Fist, PokeBasis, 0.12, 0);
+      Check(after.mEnd > 0, "the hand stays a moment after the pose is lost (no flicker)");
+      const auto later = hold(tracker, now, Pose::Fist, PokeBasis, 0.4, 0);
+      Check(later.mEnd == 0, std::format("... then hides ({:.2f})", later.mEnd));
+    }
+    {
+      // A fist closing passes through the middle finger's shape briefly:
+      // under the hold time, nothing
+      Tracker tracker;
+      double now = 100;
+      const auto passing = hold(tracker, now, Pose::MiddleFinger, PokeBasis, 0.05, 0.05);
+      const auto closed = hold(tracker, now, Pose::Fist, PokeBasis, 0.4, 0.4);
+      Check(passing.mEarly == 0 && closed.mEarly == 0, "passing through the middle finger for 0.05 s shows nothing");
+    }
+    {
+      Tracker tracker;
+      double now = 100;
+      (void)hold(tracker, now, Pose::ThumbsUp, ThumbsUpBasis, 0.6, 0);
+      const auto lost = tracker.Update(now, {HandJoints {}, HandJoints {}}, {}, Viewer);
+      Check(lost.mDiagnostics[1].mEmote == HandPose::None, "losing tracking ends the emote");
+    }
+  });
+
+  Scenario("What shows the hand follows the two settings (ADR-051)", [] {
+    const Vector3 at {0.1f, 1.0f, -0.35f};
+    const auto shown = [&](Pose pose, const HandBasis& basis, const Tracker::Shown& settings) {
+      Tracker tracker;
+      tracker.SetShown(settings);
+      double now = 100;
+      float visibility = 0;
+      for (double t = 0; t < 0.5; t += FrameTime) {
+        visibility = tracker.Update(now, {HandJoints {}, MakeHand(pose, basis, at)}, {}, Viewer).mHandVisibility[1];
+        now += FrameTime;
+      }
+      return visibility > 0.99f;
+    };
+    const Tracker::Shown both {};
+    const Tracker::Shown noEmotes {.mEmotes = false};
+    const Tracker::Shown noPointing {.mGestures = false};
+    const Tracker::Shown noPointingNoPanel {.mGestures = false, .mAnyPanel = false};
+    const Tracker::Shown noEmotesNoPanel {.mEmotes = false, .mAnyPanel = false};
+    Check(shown(Pose::MiddleFinger, PokeBasis, both) && shown(Pose::Point, PokeBasis, both), "both on: emotes and pointing show");
+    Check(!shown(Pose::MiddleFinger, PokeBasis, noEmotes) && !shown(Pose::ThumbsUp, ThumbsUpBasis, noEmotes),
+      "\"Show emotes\" off: the middle finger and thumbs up don't");
+    Check(shown(Pose::Point, PokeBasis, noEmotes), "... pointing still does, by \"Show my hand while pointing\"");
+    Check(!shown(Pose::Point, PokeBasis, noPointing) && !shown(Pose::TwoFingers, PokeBasis, noPointing),
+      "pointing off, a panel shown: pointing and the peace sign don't show");
+    Check(shown(Pose::MiddleFinger, PokeBasis, noPointing), "... the middle finger still does");
+    Check(shown(Pose::Point, PokeBasis, noPointingNoPanel) && shown(Pose::TwoFingers, PokeBasis, noPointingNoPanel),
+      "pointing off, no panel shown: pointing and the peace sign show as emotes");
+    Check(shown(Pose::Point, PokeBasis, noEmotesNoPanel), "emotes off, no panel shown: pointing shows by its own setting");
+  });
+
+  Scenario("Emote-only poses never interact beside a panel", [] {
+    for (const auto pose: {Pose::MiddleFinger, Pose::ThumbsUp}) {
+      const auto& basis = pose == Pose::ThumbsUp ? ThumbsUpBasis : PokeBasis;
+      Simulation sim;
+      sim.Hold(pose, basis, OnA(0, 0, 0.10f), 0.4);
+      sim.Move(pose, basis, OnA(0, 0, 0.10f), OnA(0, 0, -0.04f), 0.3);
+      sim.Hold(pose, basis, OnA(0, 0, -0.04f), 0.3);
+      sim.Move(pose, basis, OnA(0, 0, -0.04f), OnA(0.05f, 0, -0.04f), 0.3);
+      sim.Move(pose, basis, OnA(0.05f, 0, -0.04f), OnA(0.05f, 0, 0.10f), 0.3);
+      const char* name = pose == Pose::ThumbsUp ? "thumbs up" : "the middle finger";
+      Check(sim.mRecorder.mUpdates.empty(), std::format("{}: no cursor, tap or scroll ({} updates)", name, sim.mRecorder.mUpdates.size()));
+      Check(sim.mRecorder.mLastVisibility > 0.99f, std::format("{}: the hand still shows", name));
+    }
+    // Pointing beside the same panel still taps: the catalog didn't change it
+    Simulation sim;
+    sim.Hold(Pose::Point, PokeBasis, OnA(0, 0, 0.05f), 0.3);
+    sim.Move(Pose::Point, PokeBasis, OnA(0, 0, 0.05f), OnA(0, 0, -0.01f), 0.15);
+    sim.Move(Pose::Point, PokeBasis, OnA(0, 0, -0.01f), OnA(0, 0, 0.05f), 0.15);
+    Check(sim.mRecorder.mTouches == 1 && sim.mRecorder.mReleases == 1, "pointing still taps once");
+  });
+
   Scenario("Stress test: noisy holds, 50 random seeds each", [] {
     int heldOnPanel = 0;
     int heldInFront = 0;

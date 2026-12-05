@@ -150,8 +150,10 @@ const XrCompositionLayerBaseHeader* Hands::Frame(const FrameInput& input, HostLi
   if (!(state.mFlags & SharedAbi::HandFlags::WantsSamples) || !link.OwnsStatus()) {
     return nullptr;
   }
-  // No panels: no samples; the host times out and lets go (XR-19)
-  if (input.mPanels.empty() || !EnsureTrackers()) {
+  // No panels: no samples, so the host times out and lets go (XR-19);
+  // unless the host shows emotes, which show with no panels (ADR-051, XR-22)
+  const bool emotes = (state.mFlags & SharedAbi::HandFlags::Emotes) != 0;
+  if ((input.mPanels.empty() && !emotes) || !EnsureTrackers()) {
     return nullptr;
   }
   Locate(input.mDisplayTime);

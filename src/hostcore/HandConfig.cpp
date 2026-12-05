@@ -15,6 +15,7 @@ HandSettings Read(const Json& settings) noexcept {
   const auto section = JsonUtil::GetOr<Json>(settings, "hands", Json {});
   hands.mEnabled = JsonUtil::GetOr<bool>(section, "enabled", true);
   hands.mShowWhilePointing = JsonUtil::GetOr<bool>(section, "showWhilePointing", true);
+  hands.mShowEmotes = JsonUtil::GetOr<bool>(section, "showEmotes", true);
   const float offset = JsonUtil::GetOr<float>(section, "tapOffsetUpMillimeters", 0.0f);
   hands.mTapOffsetUpMillimeters = std::isfinite(offset)
     ? std::clamp(offset, -HandSettings::MaxTapOffsetMillimeters, HandSettings::MaxTapOffsetMillimeters)
@@ -30,6 +31,7 @@ void Write(Json& settings, const HandSettings& hands) {
   }
   section["enabled"] = hands.mEnabled;
   section["showWhilePointing"] = hands.mShowWhilePointing;
+  section["showEmotes"] = hands.mShowEmotes;
   section["tapOffsetUpMillimeters"] = hands.mTapOffsetUpMillimeters;
   section["reverseScroll"] = hands.mReverseScroll;
   settings["hands"] = std::move(section);

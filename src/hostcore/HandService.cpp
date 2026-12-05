@@ -24,7 +24,7 @@ namespace OpenDesktopVR::Host {
 using namespace std::chrono_literals;
 using HandInteraction::CursorUpdate;
 using HandInteraction::FrameResult;
-using HandInteraction::Gesture;
+using HandInteraction::HandPose;
 using HandInteraction::HandJoints;
 using HandInteraction::Phase;
 using HandInteraction::TouchState;
@@ -109,7 +109,7 @@ struct HandService::Impl {
     bool mActive {false};
     double mStart {0};
     uint64_t mPanelID {0};
-    Gesture mGesture {Gesture::None};
+    HandPose mGesture {HandPose::None};
     bool mHold {false};
     bool mDrag {false};
     int64_t mWheel {0};
@@ -128,6 +128,8 @@ struct HandService::Impl {
   };
   std::array<Held, 2> mHeld {};
   std::array<bool, 2> mLostTooLong {};// let go for that: said in the touch log
+  // The emote last logged per hand (ADR-051)
+  std::array<HandPose, 2> mLoggedEmote {};
 
   mutable std::mutex mStatsMutex;
   HandServiceStats mStats;
@@ -160,6 +162,7 @@ struct HandService::Impl {
   std::array<bool, 2> Type(const std::array<HandJoints, 2>& hands);
   void StopTyping();
   void LogTouches(const FrameResult& result);
+  void LogEmotes(const FrameResult& result);
   void EndTouch(std::size_t hand, const char* why);
   // `gap`: tracking stopped (counted when it lets go of a touch)
   void Reset(const char* why, bool gap = true);
@@ -284,8 +287,11 @@ void HandService::Impl::ApplySettings() {
   if (turnedOff) {
     Reset("hands were turned off", false);
   }
-  mFlags = settings.mEnabled ? SharedAbi::HandFlags::WantsSamples : 0;
-  if (!settings.mShowWhilePointing) {
+  // "Show emotes" (ADR-051): the layer samples without panels too
+  mFlags = settings.mEnabled
+    ? (SharedAbi::HandFlags::WantsSamples | (settings.mShowEmotes ? SharedAbi::HandFlags::Emotes : 0u))
+    : 0u;
+  if (!settings.mShowWhilePointing && !settings.mShowEmotes) {
     mVisibility = {};
   }
   WriteState();
@@ -447,11 +453,19 @@ void HandService::Impl::Process(const SharedAbi::TrackingSample& sample) {
     mSorted.push_back(mGeometry[i]);
   }
 
+  // What shows the hand (ADR-051): any panel shown, of any kind, makes
+  // pointing and the peace sign follow "Show my hand while pointing"
+  mTracker.SetShown({
+    .mGestures = mSettings.mShowWhilePointing,
+    .mEmotes = mSettings.mShowEmotes,
+    .mAnyPanel = mPanels && !mPanels->empty(),
+  });
   const auto result = mTracker.Update(mNow, hands, mSorted, mViewer);
   Route(result);
   RoutePinches(mPinch.Update(hands, mPages, mViewer));
   LogTouches(result);
-  mVisibility = mSettings.mShowWhilePointing ? result.mHandVisibility : std::array<float, 2> {};
+  LogEmotes(result);
+  mVisibility = result.mHandVisibility;
   if (mKeyboard) {
     mVisibility = {1.0f, 1.0f};// both hands while the keyboard shows (K2)
   }
@@ -523,6 +537,22 @@ void HandService::Impl::RoutePinches(const HandInteraction::PinchUpdates& pinche
   }
 }
 
+// An emote-only pose, or any emote with no panel to point at (ADR-051)
+void HandService::Impl::LogEmotes(const FrameResult& result) {
+  for (std::size_t h = 0; h < 2; ++h) {
+    const auto emote = result.mDiagnostics[h].mEmote;
+    if (emote == mLoggedEmote[h]) {
+      continue;
+    }
+    mLoggedEmote[h] = emote;
+    const bool anyPanel = mPanels && !mPanels->empty();
+    if (emote != HandPose::None && (!HandInteraction::TraitsOf(emote).mGesture || !anyPanel)) {
+      Log::Info("Hands: {} hand emote: {}{}", HandName(h), HandInteraction::TraitsOf(emote).mName,
+        mSettings.mShowEmotes ? "" : " (not shown: \"Show emotes\" is off)");
+    }
+  }
+}
+
 void HandService::Impl::LogTouches(const FrameResult& result) {
   for (std::size_t h = 0; h < 2; ++h) {
     const auto& diagnostics = result.mDiagnostics[h];
@@ -538,7 +568,7 @@ void HandService::Impl::LogTouches(const FrameResult& result) {
         "Touch: {} hand, {}, on '{}' at ({:.3f}, {:.3f}); came in at slope ({:.2f}, {:.2f}), {:.0f} degrees off straight; "
         "noise {:.2f} mm, a tap ends {:.1f} mm back",
         HandName(h),
-        touch.mGesture == Gesture::Scroll ? "two fingers" : "pointing",
+        touch.mGesture == HandPose::TwoFingers ? "two fingers" : "pointing",
         entry ? StringUtil::Narrow(entry->mName) : std::string {"?"},
         diagnostics.mNearest.mU,
         diagnostics.mNearest.mV,
@@ -550,7 +580,7 @@ void HandService::Impl::LogTouches(const FrameResult& result) {
       ++mPeriodTouches;
       Count([&](auto& stats) {
         ++stats.mTouches;
-        stats.mScrollTouches += touch.mGesture == Gesture::Scroll ? 1 : 0;
+        stats.mScrollTouches += touch.mGesture == HandPose::TwoFingers ? 1 : 0;
       });
       continue;
     }
@@ -578,7 +608,7 @@ void HandService::Impl::EndTouch(std::size_t hand, const char* why) {
   if (!touch.mActive) {
     return;
   }
-  const char* kind = touch.mGesture == Gesture::Scroll ? "scroll" : touch.mDrag ? "drag" : touch.mHold ? "hold" : "tap";
+  const char* kind = touch.mGesture == HandPose::TwoFingers ? "scroll" : touch.mDrag ? "drag" : touch.mHold ? "hold" : "tap";
   Log::Info("Touch: {} hand let go: a {} of {:.0f} ms{}{}{}",
     HandName(hand),
     kind,
@@ -587,7 +617,7 @@ void HandService::Impl::EndTouch(std::size_t hand, const char* why) {
     why ? ", " : "",
     why ? why : "");
   Count([&](auto& stats) {
-    if (touch.mGesture != Gesture::Scroll) {
+    if (touch.mGesture != HandPose::TwoFingers) {
       stats.mDrags += touch.mDrag ? 1 : 0;
       stats.mHolds += (!touch.mDrag && touch.mHold) ? 1 : 0;
       stats.mTaps += (!touch.mDrag && !touch.mHold) ? 1 : 0;

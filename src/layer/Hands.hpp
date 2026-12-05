@@ -4,8 +4,9 @@
 // Hands inside the game (doc 03 steps 2 and 4, doc 05 "Hand visual"):
 // - Tracking: once the host asks for samples, one hand tracker per hand
 //   (created once; a refusal turns hands off for the session, XR-2). While
-//   panels are composed, each frame's joints (LOCAL space, at the frame's
-//   display time) go to the host with the head pose. A hand with any
+//   panels are composed, or the host shows emotes (ADR-051), each frame's
+//   joints (LOCAL space, at the frame's display time) go to the host with
+//   the head pose (when panels are composed). A hand with any
 //   invalid or non-finite joint is untracked for that frame (XR-10).
 // - Drawing: the host says how much of each hand to show (its pointing
 //   pose, the user's settings). The hand is drawn where it is this frame,

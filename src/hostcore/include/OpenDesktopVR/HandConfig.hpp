@@ -3,7 +3,7 @@
 //
 // Hand settings in settings.json (doc 09 "Settings storage"):
 //
-//   "hands": {"enabled": true, "showWhilePointing": true,
+//   "hands": {"enabled": true, "showWhilePointing": true, "showEmotes": true,
 //             "tapOffsetUpMillimeters": 0, "reverseScroll": false}
 //
 // Reading is tolerant (ST-4): a missing or malformed value reads as its
