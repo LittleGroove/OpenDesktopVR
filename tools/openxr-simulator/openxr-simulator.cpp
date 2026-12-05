@@ -1556,6 +1556,7 @@ int main(int rawArgc, char** rawArgv) {
   bool depthOrder = false;
   bool recenter = false;
   bool quickMenu = false;
+  bool emotes = false;
   std::vector<char*> positional;
   for (int i = 0; i < rawArgc; ++i) {
     const std::string_view arg {rawArgv[i]};
@@ -1581,6 +1582,8 @@ int main(int rawArgc, char** rawArgv) {
       recenter = true;
     } else if (arg == "--quick-menu") {
       quickMenu = true;
+    } else if (arg == "--emotes") {
+      emotes = true;
     } else {
       positional.push_back(rawArgv[i]);
     }
@@ -1949,6 +1952,101 @@ int main(int rawArgc, char** rawArgv) {
 
     layerDestroySession(session);
     layerDestroyInstance(instance);
+    std::printf("\n%s (%d failed)\n", checks.mFailures == 0 ? "PASSED" : "FAILED", checks.mFailures);
+    return checks.mFailures == 0 ? 0 : 1;
+  }
+
+  // M9 (ADR-051, XR-22): emotes with every panel hidden. The host was
+  // started with --hidden-panels, so the layer composes no panel; it still
+  // tracks hands because the host shows emotes, and draws the hand for an
+  // emote, not for other shapes
+  if (emotes) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    int quadFrames = 0;
+    const auto frame = [&](const std::optional<HandJoints>& hand) {
+      XrEventDataBuffer event {XR_TYPE_EVENT_DATA_BUFFER};
+      while (layerPollEvent && layerPollEvent(instance, &event) == XR_SUCCESS) {
+        event = {XR_TYPE_EVENT_DATA_BUFFER};
+      }
+      gRuntime.mHands = {};
+      if (hand) {
+        gRuntime.mHands[1] = *hand;
+      }
+      const XrFrameEndInfo frameEndInfo {
+        .type = XR_TYPE_FRAME_END_INFO,
+        .displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() + 1'000'000'000,
+        .environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE,
+        .layerCount = 1,
+        .layers = &gameLayerHeader,
+      };
+      layerEndFrame(session, &frameEndInfo);
+      if (gRuntime.mQuadCount > 0) {
+        ++quadFrames;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(11111));
+    };
+    // The layer makes its hand trackers only once it samples
+    const auto deadline = Clock::now() + std::chrono::seconds(15);
+    while (gRuntime.mHandTrackersCreated < 2 && Clock::now() < deadline) {
+      frame(std::nullopt);
+    }
+    checks.Check(gRuntime.mHandTrackersCreated == 2,
+      std::format("with no panel shown, the layer tracks hands for emotes ({} trackers)", gRuntime.mHandTrackersCreated));
+    // In front of the head (which looks down), a little right
+    const Vector3 tip = HMDPose.mPosition + Vector3 {0.10f, -0.25f, -0.30f};
+    struct Shown {
+      int mFrames {0};
+      int mHandFrames {0};
+      // Hand frames after the first half second (an emote has shown, or a
+      // lost one has hidden, by then)
+      int mLateFrames {0};
+      int mLateHandFrames {0};
+      int mMaxCoverage {0};
+    };
+    const auto hold = [&](const char* name, Pose pose, const HandBasis& basis, double seconds) {
+      std::printf("  ... %s\n", name);
+      Shown shown;
+      const auto begin = Clock::now();
+      while (true) {
+        const double t = std::chrono::duration<double>(Clock::now() - begin).count();
+        if (t >= seconds) {
+          break;
+        }
+        frame(MakeHand(pose, basis, tip));
+        ++shown.mFrames;
+        shown.mLateFrames += t > 0.5 ? 1 : 0;
+        if (gRuntime.mHandLayerThisFrame) {
+          ++shown.mHandFrames;
+          shown.mLateHandFrames += t > 0.5 ? 1 : 0;
+          shown.mMaxCoverage = std::max(shown.mMaxCoverage, gRuntime.mHandLayerCoverage);
+        }
+      }
+      return shown;
+    };
+    const auto flat = hold("a flat hand", Pose::Flat, PokeBasis, 1.0);
+    const auto middle = hold("the middle finger", Pose::MiddleFinger, PokeBasis, 1.5);
+    const auto fist = hold("a fist, thumb tucked", Pose::FistThumbTucked, ThumbsUpBasis, 1.5);
+    const auto thumbs = hold("thumbs up", Pose::ThumbsUp, ThumbsUpBasis, 1.5);
+    const auto sideways = hold("the thumb sideways", Pose::ThumbsUp, PokeBasis, 1.5);
+    const auto pointing = hold("pointing", Pose::Point, PokeBasis, 1.5);
+    std::printf("\nResults\n");
+    checks.Check(flat.mHandFrames == 0, std::format("a flat hand stays hidden ({} of {} frames showed it)", flat.mHandFrames, flat.mFrames));
+    const auto shows = [&](const char* name, const Shown& shown) {
+      checks.Check(shown.mLateFrames > 0 && shown.mLateHandFrames == shown.mLateFrames && shown.mMaxCoverage > 500,
+        std::format("{} shows the hand with no panels ({} of {} frames after 0.5 s; {} pixels drawn)", name,
+          shown.mLateHandFrames, shown.mLateFrames, shown.mMaxCoverage));
+    };
+    const auto hides = [&](const char* name, const Shown& shown) {
+      checks.Check(shown.mLateHandFrames == 0,
+        std::format("{} doesn't show it ({} of {} frames after 0.5 s showed it)", name, shown.mLateHandFrames, shown.mLateFrames));
+    };
+    shows("the middle finger", middle);
+    hides("a fist with its thumb tucked", fist);
+    shows("thumbs up", thumbs);
+    hides("a sideways thumb", sideways);
+    shows("pointing", pointing);
+    checks.Check(quadFrames == 0, std::format("no panel was composed ({} frames had one)", quadFrames));
     std::printf("\n%s (%d failed)\n", checks.mFailures == 0 ? "PASSED" : "FAILED", checks.mFailures);
     return checks.mFailures == 0 ? 0 : 1;
   }

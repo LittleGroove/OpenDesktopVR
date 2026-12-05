@@ -124,6 +124,15 @@ add_test(
     -- $<TARGET_FILE:openxr-simulator> --quick-menu ${ODVR_SIM_ARGS} ${ODVR_SIM_OUT}/quick-menu
 )
 set_tests_properties(sim-quick-menu PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL" PASS_REGULAR_EXPRESSION "PASSED" TIMEOUT 200)
+# M9 (ADR-051): emotes with every panel hidden: the layer still tracks
+# hands, and draws the middle finger, thumbs up and pointing, not a flat
+# hand, a tucked thumb or a sideways one (XR-22)
+add_test(
+  NAME sim-emotes
+  COMMAND with-host $<TARGET_FILE:OpenDesktopVR> --hidden-panels
+    -- $<TARGET_FILE:openxr-simulator> --emotes ${ODVR_SIM_ARGS} ${ODVR_SIM_OUT}/emotes
+)
+set_tests_properties(sim-emotes PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL" PASS_REGULAR_EXPRESSION "PASSED" TIMEOUT 200)
 # M4c: two panels overlapping in depth, given nearest first: back to front in
 # every frame
 add_test(
