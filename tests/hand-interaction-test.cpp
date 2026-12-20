@@ -1022,9 +1022,37 @@ int main() {
     Check(thumbs.mEnd > 0.99f && thumbs.mEarly == 0, std::format("thumbs up shows the hand after 0.08 s ({:.2f})", thumbs.mEnd));
     Check(thumbs.mLast.mDiagnostics[1].mEmote == HandPose::ThumbsUp, "... as the thumbs up emote");
 
-    Check(fresh(Pose::ThumbsUp, PokeBasis, 0.6).mEnd == 0, "a straight thumb pointing sideways doesn't show");
+    // Thumbs up in any direction (decided 2026-12-20): the thumb held out,
+    // not resting on the fist
+    const auto sideways = fresh(Pose::ThumbsUp, PokeBasis, 0.6);
+    Check(sideways.mEnd > 0.99f && sideways.mLast.mDiagnostics[1].mEmote == HandPose::ThumbsUp,
+      "a straight thumb held out sideways shows, as thumbs up");
+    Check(fresh(Pose::ThumbsUp, ThumbsDownBasis, 0.6).mEnd > 0.99f, "... and pointing down");
     Check(fresh(Pose::FistThumbTucked, ThumbsUpBasis, 0.6).mEnd == 0, "a fist with its thumb tucked doesn't show");
+    const auto fist = fresh(Pose::Fist, ThumbsUpBasis, 0.6);
+    Check(fist.mEnd == 0, std::format("a fist with its thumb resting along the index doesn't show (thumb {:.0f} mm out)",
+      fist.mLast.mDiagnostics[1].mThumbReach * 1000));
     Check(fresh(Pose::Fist, PokeBasis, 0.6).mEnd == 0, "a fist doesn't show");
+    {
+      // The direction check is kept, for poses where it matters
+      Settings upOnly;
+      upOnly.mThumbUpMinCosine = 0.71f;
+      upOnly.mThumbUpReleaseCosine = 0.57f;
+      Tracker tracker {upOnly};
+      double now = 100;
+      Check(hold(tracker, now, Pose::ThumbsUp, PokeBasis, 0.6, 0).mEnd == 0, "asked for up: a sideways thumb doesn't show");
+      Tracker upright {upOnly};
+      now = 100;
+      Check(hold(upright, now, Pose::ThumbsUp, ThumbsUpBasis, 0.6, 0).mEnd > 0.99f, "... an upright one does");
+    }
+    // The middle finger can't straighten as a pointing index does: its own,
+    // looser value (round 29)
+    const auto bent = fresh(Pose::MiddleFingerBent, PokeBasis, 0.6);
+    Check(bent.mEnd > 0.99f && bent.mLast.mDiagnostics[1].mEmote == HandPose::MiddleFinger,
+      std::format("a middle finger bent at its knuckle (curl {:.2f}) shows", bent.mLast.mDiagnostics[1].mCurls.mMiddle));
+    const auto half = fresh(Pose::HalfClosed, PokeBasis, 0.6);
+    Check(half.mEnd == 0, std::format("a hand loosely closing, the middle a little behind (curls {:.2f} and {:.2f}), doesn't",
+      half.mLast.mDiagnostics[1].mCurls.mIndex, half.mLast.mDiagnostics[1].mCurls.mMiddle));
     Check(fresh(Pose::Flat, PokeBasis, 0.6).mEnd == 0, "a flat hand doesn't show");
     Check(fresh(Pose::Relaxed, PokeBasis, 0.6).mEnd == 0, "a relaxed hand doesn't show");
 

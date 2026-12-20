@@ -125,8 +125,9 @@ add_test(
 )
 set_tests_properties(sim-quick-menu PROPERTIES FAIL_REGULAR_EXPRESSION "FAIL" PASS_REGULAR_EXPRESSION "PASSED" TIMEOUT 200)
 # M9 (ADR-051): emotes with every panel hidden: the layer still tracks
-# hands, and draws the middle finger, thumbs up and pointing, not a flat
-# hand, a tucked thumb or a sideways one (XR-22)
+# hands, and draws the middle finger, thumbs up (up or sideways) and
+# pointing, not a flat hand or a fist with its thumb tucked or along the
+# index (XR-22)
 add_test(
   NAME sim-emotes
   COMMAND with-host $<TARGET_FILE:OpenDesktopVR> --hidden-panels

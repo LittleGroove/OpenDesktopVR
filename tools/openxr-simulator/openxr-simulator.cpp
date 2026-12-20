@@ -2025,8 +2025,9 @@ int main(int rawArgc, char** rawArgv) {
       return shown;
     };
     const auto flat = hold("a flat hand", Pose::Flat, PokeBasis, 1.0);
-    const auto middle = hold("the middle finger", Pose::MiddleFinger, PokeBasis, 1.5);
+    const auto middle = hold("the middle finger, bent at its knuckle", Pose::MiddleFingerBent, PokeBasis, 1.5);
     const auto fist = hold("a fist, thumb tucked", Pose::FistThumbTucked, ThumbsUpBasis, 1.5);
+    const auto along = hold("a fist, thumb along the index", Pose::Fist, ThumbsUpBasis, 1.5);
     const auto thumbs = hold("thumbs up", Pose::ThumbsUp, ThumbsUpBasis, 1.5);
     const auto sideways = hold("the thumb sideways", Pose::ThumbsUp, PokeBasis, 1.5);
     const auto pointing = hold("pointing", Pose::Point, PokeBasis, 1.5);
@@ -2043,8 +2044,9 @@ int main(int rawArgc, char** rawArgv) {
     };
     shows("the middle finger", middle);
     hides("a fist with its thumb tucked", fist);
+    hides("a fist with its thumb along the index", along);
     shows("thumbs up", thumbs);
-    hides("a sideways thumb", sideways);
+    shows("a thumb held out sideways", sideways);
     shows("pointing", pointing);
     checks.Check(quadFrames == 0, std::format("no panel was composed ({} frames had one)", quadFrames));
     std::printf("\n%s (%d failed)\n", checks.mFailures == 0 ? "PASSED" : "FAILED", checks.mFailures);

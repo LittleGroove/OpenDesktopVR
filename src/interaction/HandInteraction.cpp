@@ -47,6 +47,14 @@ float ThumbCurl(const HandJoints& hand) {
   return std::clamp(total / (std::numbers::pi_v<float> / 2), 0.0f, 1.0f);
 }
 
+// How far the thumb is held out: from its tip to the index finger's middle
+// joint (on a fist, a thumb resting along or over the index is close to it)
+float ThumbReach(const HandJoints& hand) {
+  return (hand.mJoints[static_cast<std::size_t>(Joint::ThumbTip)].mPosition
+          - hand.mJoints[static_cast<std::size_t>(Joint::IndexIntermediate)].mPosition)
+    .Length();
+}
+
 // How straight up the thumb points, from its middle joint to its tip:
 // LOCAL space is gravity-aligned, +Y up (OpenXR's reference spaces)
 float ThumbUpCosine(const HandJoints& hand) {
@@ -500,17 +508,27 @@ void Tracker::UpdateHand(
          && curls.mMiddle <= s.mPointIndexMaxCurl
          && curls.mRing >= s.mPointOthersMinCurl);
   };
-  // Emotes (ADR-051): the middle finger out as straight as the index is
-  // for pointing, with the pointing values
+  // Emotes (ADR-051). The middle finger out, the index and ring curled; the
+  // middle has its own, looser value (it can't straighten as a pointing
+  // index does), and the two beside it must be clearly more curled
   const auto isMiddleFinger = [&](bool holding) {
+    const float margin = holding ? s.mMiddleFingerReleaseMargin : s.mMiddleFingerMargin;
     return holding
-      ? (curls.mMiddle <= s.mPointIndexReleaseCurl
+      ? (curls.mMiddle <= s.mMiddleFingerReleaseCurl
          && curls.mIndex >= s.mPointOthersReleaseCurl
-         && curls.mRing >= s.mPointOthersReleaseCurl)
-      : (curls.mMiddle <= s.mPointIndexMaxCurl
+         && curls.mRing >= s.mPointOthersReleaseCurl
+         && curls.mIndex - curls.mMiddle >= margin
+         && curls.mRing - curls.mMiddle >= margin)
+      : (curls.mMiddle <= s.mMiddleFingerMaxCurl
          && curls.mIndex >= s.mPointOthersMinCurl
-         && curls.mRing >= s.mPointOthersMinCurl);
+         && curls.mRing >= s.mPointOthersMinCurl
+         && curls.mIndex - curls.mMiddle >= margin
+         && curls.mRing - curls.mMiddle >= margin);
   };
+  // Thumbs up: the fingers curled and the thumb held out straight, in any
+  // direction unless mThumbUpMinCosine asks for up
+  const float thumbReach = ThumbReach(joints);
+  diag.mThumbReach = thumbReach;
   const auto isThumbsUp = [&](bool holding) {
     const float up = ThumbUpCosine(joints);
     return holding
@@ -518,11 +536,13 @@ void Tracker::UpdateHand(
          && curls.mMiddle >= s.mPointOthersReleaseCurl
          && curls.mRing >= s.mPointOthersReleaseCurl
          && curls.mThumb <= s.mThumbReleaseCurl
+         && thumbReach >= s.mThumbReleaseReach
          && up >= s.mThumbUpReleaseCosine)
       : (curls.mIndex >= s.mPointOthersMinCurl
          && curls.mMiddle >= s.mPointOthersMinCurl
          && curls.mRing >= s.mPointOthersMinCurl
          && curls.mThumb <= s.mThumbMaxCurl
+         && thumbReach >= s.mThumbMinReach
          && up >= s.mThumbUpMinCosine);
   };
   const auto is = [&](HandPose candidate, bool holding) {

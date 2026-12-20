@@ -183,15 +183,28 @@ struct Settings {
   float mPointOthersMinCurl {0.55f};
   float mPointOthersReleaseCurl {0.40f};
 
-  // Emotes (ADR-051): the middle finger and the two curled fingers beside
-  // it use the pointing values. Thumbs up: its two joints bent this much at
-  // most in all (1 = 90 degrees)...
+  // Emotes (ADR-051). The middle finger: a middle finger held out with the
+  // index and ring curled can't straighten as fully as a pointing index
+  // (it stays bent at its knuckle), so it has its own, looser value; the
+  // index and ring use the pointing values, and must each be curled this
+  // much more than the middle (so a half-closed hand isn't one)
+  float mMiddleFingerMaxCurl {0.55f};
+  float mMiddleFingerReleaseCurl {0.70f};
+  float mMiddleFingerMargin {0.25f};
+  float mMiddleFingerReleaseMargin {0.15f};
+  // Thumbs up, in any direction (decided 2026-12-20): the thumb's two
+  // joints bent this much at most in all (1 = 90 degrees)...
   float mThumbMaxCurl {0.67f};
   float mThumbReleaseCurl {0.80f};
-  // ... and the thumb, from its middle joint to its tip, within this angle
-  // of straight up, as a cosine (0.71 is 45 degrees; 0.57 about 55)
-  float mThumbUpMinCosine {0.71f};
-  float mThumbUpReleaseCosine {0.57f};
+  // ... its tip this far from the index finger's middle joint, so it's held
+  // out, not resting along the fist (meters)...
+  float mThumbMinReach {0.040f};
+  float mThumbReleaseReach {0.032f};
+  // ... and, if raised above -1, the thumb (from its middle joint to its
+  // tip) within this angle of straight up, as a cosine (0.71 is 45 degrees;
+  // 0.57 about 55). -1 is any direction
+  float mThumbUpMinCosine {-1.0f};
+  float mThumbUpReleaseCosine {-1.0f};
   // An emote shows the hand once held mArmDelay, as pointing does (decided
   // 2026-12-04), and hides mDisarmDelay after the pose is lost
 
@@ -395,6 +408,9 @@ struct HandDiagnostics {
   std::optional<uint64_t> mNearestPanelID;
   PanelProjection mNearest {};
   float mAimCosine {};
+  // From the thumb's tip to the index finger's middle joint (meters): how
+  // far the thumb is held out (ADR-051)
+  float mThumbReach {};
   // Estimated fingertip tracking noise (standard deviation, meters), and the
   // pull-back distance that ends a quick tap because of it
   float mTrackingNoise {};

@@ -547,8 +547,13 @@ void HandService::Impl::LogEmotes(const FrameResult& result) {
     mLoggedEmote[h] = emote;
     const bool anyPanel = mPanels && !mPanels->empty();
     if (emote != HandPose::None && (!HandInteraction::TraitsOf(emote).mGesture || !anyPanel)) {
-      Log::Info("Hands: {} hand emote: {}{}", HandName(h), HandInteraction::TraitsOf(emote).mName,
-        mSettings.mShowEmotes ? "" : " (not shown: \"Show emotes\" is off)");
+      // The measures it was recognised by, for tuning (curls: 0 straight,
+      // 1 curled)
+      const auto& d = result.mDiagnostics[h];
+      Log::Info("Hands: {} hand emote: {}{} (curls: index {:.2f}, middle {:.2f}, ring {:.2f}, thumb {:.2f}; thumb out {:.0f} mm)",
+        HandName(h), HandInteraction::TraitsOf(emote).mName,
+        mSettings.mShowEmotes ? "" : " (not shown: \"Show emotes\" is off)", d.mCurls.mIndex, d.mCurls.mMiddle,
+        d.mCurls.mRing, d.mCurls.mThumb, d.mThumbReach * 1000.0f);
     }
   }
 }

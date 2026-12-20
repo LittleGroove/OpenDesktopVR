@@ -23,12 +23,16 @@ enum class Pose {
   Flat,
   Fist,
   Relaxed,
-  // Emotes (ADR-051): only the middle finger out; a fist with the thumb
-  // straight out from the hand (up, with ThumbsUpBasis); a fist with the
-  // thumb tucked across the fingers
+  // Emotes (ADR-051): only the middle finger out; the same, bent at its
+  // knuckle as a real one is; a fist with the thumb straight out from the
+  // hand (up, with ThumbsUpBasis); a fist with the thumb tucked across the
+  // fingers. (Fist's thumb rests along the curled index.)
   MiddleFinger,
+  MiddleFingerBent,
   ThumbsUp,
   FistThumbTucked,
+  // A hand loosely closing, the middle finger a little behind the others
+  HalfClosed,
 };
 
 struct FingerAngles {
@@ -58,6 +62,14 @@ inline std::array<FingerAngles, 4> AnglesFor(Pose pose) {
       return {fist, fist, fist, fist};
     case Pose::MiddleFinger:
       return {curled, straight, curled, curled};
+    case Pose::MiddleFingerBent:
+      // About 70 degrees in all: a curl of 0.39
+      return {fist, FingerAngles {45, 15, 10}, fist, fist};
+    case Pose::HalfClosed: {
+      // Curls of 0.56, and 0.42 for the middle
+      constexpr FingerAngles half {40, 40, 20};
+      return {half, FingerAngles {30, 30, 15}, half, half};
+    }
     case Pose::Relaxed:
       return {relaxed, relaxed, relaxed, relaxed};
   }
@@ -82,6 +94,8 @@ inline const HandBasis LeftPokeBasis {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}};
 // Right hand, knuckles forward (-Z), thumb side up, palm facing left: a
 // thumbs up with Pose::ThumbsUp
 inline const HandBasis ThumbsUpBasis {{0, 1, 0}, {0, 0, -1}, {1, 0, 0}};
+// The same turned over: a thumbs down
+inline const HandBasis ThumbsDownBasis {{0, -1, 0}, {0, 0, -1}, {-1, 0, 0}};
 
 // Builds a hand with its index fingertip at `indexTipTarget`
 inline HandJoints
@@ -106,6 +120,12 @@ MakeHand(Pose pose, const HandBasis& basis, const Vector3& indexTipTarget) {
     set(Joint::ThumbProximal, {0.04f, 0.045f, -0.025f}, 0.0115f);
     set(Joint::ThumbDistal, {0.03f, 0.065f, -0.045f}, 0.0095f);
     set(Joint::ThumbTip, {0.012f, 0.07f, -0.055f}, 0.0085f);
+  } else if (pose == Pose::Fist) {
+    // Resting along the side of the curled index, its tip about 2 cm from
+    // the index's middle joint
+    set(Joint::ThumbProximal, {0.045f, 0.045f, -0.02f}, 0.0115f);
+    set(Joint::ThumbDistal, {0.05f, 0.07f, -0.03f}, 0.0095f);
+    set(Joint::ThumbTip, {0.045f, 0.088f, -0.035f}, 0.0085f);
   } else {
     set(Joint::ThumbProximal, {0.045f, 0.045f, -0.015f}, 0.0115f);
     set(Joint::ThumbDistal, {0.06f, 0.07f, -0.015f}, 0.0095f);
