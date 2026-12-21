@@ -1033,6 +1033,18 @@ int main() {
     Check(fist.mEnd == 0, std::format("a fist with its thumb resting along the index doesn't show (thumb {:.0f} mm out)",
       fist.mLast.mDiagnostics[1].mThumbReach * 1000));
     Check(fresh(Pose::Fist, PokeBasis, 0.6).mEnd == 0, "a fist doesn't show");
+    // Round 30: a thumb barely out showed the hand, and it stayed shown well
+    // into closing. Now it must be clearly out, and hides on the way back
+    const auto partly = fresh(Pose::ThumbPartlyOut, ThumbsUpBasis, 0.6);
+    Check(partly.mEnd == 0, std::format("a thumb only partly out ({:.0f} mm) doesn't show",
+      partly.mLast.mDiagnostics[1].mThumbReach * 1000));
+    {
+      Tracker tracker;
+      double now = 100;
+      (void)hold(tracker, now, Pose::ThumbsUp, ThumbsUpBasis, 0.6, 0);
+      const auto back = hold(tracker, now, Pose::ThumbPartlyOut, ThumbsUpBasis, 0.4, 0);
+      Check(back.mEnd == 0, "a thumbs up hides once the thumb comes back that far");
+    }
     {
       // The direction check is kept, for poses where it matters
       Settings upOnly;

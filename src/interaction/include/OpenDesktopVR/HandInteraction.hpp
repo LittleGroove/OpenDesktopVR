@@ -194,12 +194,14 @@ struct Settings {
   float mMiddleFingerReleaseMargin {0.15f};
   // Thumbs up, in any direction (decided 2026-12-20): the thumb's two
   // joints bent this much at most in all (1 = 90 degrees)...
-  float mThumbMaxCurl {0.67f};
-  float mThumbReleaseCurl {0.80f};
-  // ... its tip this far from the index finger's middle joint, so it's held
-  // out, not resting along the fist (meters)...
-  float mThumbMinReach {0.040f};
-  float mThumbReleaseReach {0.032f};
+  float mThumbMaxCurl {0.55f};
+  float mThumbReleaseCurl {0.65f};
+  // ... its tip this far from the index finger's middle joint: clearly held
+  // out (meters). Round 30's logs: a thumb resting on the fist measures
+  // about 25-40 mm, one held fully out 70-85 mm; at 40 mm a thumb barely
+  // moved out showed the hand, and it stayed shown well into closing
+  float mThumbMinReach {0.060f};
+  float mThumbReleaseReach {0.050f};
   // ... and, if raised above -1, the thumb (from its middle joint to its
   // tip) within this angle of straight up, as a cosine (0.71 is 45 degrees;
   // 0.57 about 55). -1 is any direction

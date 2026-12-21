@@ -33,6 +33,10 @@ enum class Pose {
   FistThumbTucked,
   // A hand loosely closing, the middle finger a little behind the others
   HalfClosed,
+  // A fist with the thumb only partly out: three tenths of the way from
+  // resting along the index to fully out (its tip about 42 mm from the
+  // index's middle joint)
+  ThumbPartlyOut,
 };
 
 struct FingerAngles {
@@ -58,6 +62,7 @@ inline std::array<FingerAngles, 4> AnglesFor(Pose pose) {
       return {straight, straight, straight, straight};
     case Pose::Fist:
     case Pose::ThumbsUp:
+    case Pose::ThumbPartlyOut:
     case Pose::FistThumbTucked:
       return {fist, fist, fist, fist};
     case Pose::MiddleFinger:
@@ -120,6 +125,10 @@ MakeHand(Pose pose, const HandBasis& basis, const Vector3& indexTipTarget) {
     set(Joint::ThumbProximal, {0.04f, 0.045f, -0.025f}, 0.0115f);
     set(Joint::ThumbDistal, {0.03f, 0.065f, -0.045f}, 0.0095f);
     set(Joint::ThumbTip, {0.012f, 0.07f, -0.055f}, 0.0085f);
+  } else if (pose == Pose::ThumbPartlyOut) {
+    set(Joint::ThumbProximal, {0.0465f, 0.042f, -0.017f}, 0.0115f);
+    set(Joint::ThumbDistal, {0.059f, 0.061f, -0.024f}, 0.0095f);
+    set(Joint::ThumbTip, {0.063f, 0.0742f, -0.0275f}, 0.0085f);
   } else if (pose == Pose::Fist) {
     // Resting along the side of the curled index, its tip about 2 cm from
     // the index's middle joint
