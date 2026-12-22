@@ -22,7 +22,53 @@
 
 namespace OpenDesktopVR::Host {
 
-enum class PanelKind { TestPattern, Window, Keyboard, QuickMenu, Document };
+enum class PanelKind { TestPattern, Window, Keyboard, QuickMenu, Document, Stream };
+
+// Streams (ADR-053, doc 16): a window from another computer on the home
+// network. Each stream panel is one side of a link: sending (the computer
+// that plays it) or receiving (the PC that shows it in VR).
+enum class StreamRole { Unset, Sending, Receiving };
+
+struct StreamConfig {
+  StreamRole mRole {StreamRole::Unset};
+  // The link, once made: its ID and the other computer's key (hex), name
+  // and, on the sending side, the last address that answered
+  std::string mLink;
+  std::string mPeerKey;
+  std::wstring mPeerName;
+  std::string mPeerAddress;
+  // The other side removed its panel (or forgot the link): kept, to link again
+  bool mUnlinked {false};
+  // Sending side: the name the receiving side gave the panel
+  std::wstring mReceiverPanelName;
+
+  // Receiving side, the Sound section (decided 2026-12-21)
+  float mVolume {1.0f};
+  bool mMuted {false};
+  bool mMuteWhileHidden {false};// false: keeps playing while the panel is hidden
+
+  // Receiving side, Fine tuning (decided 2026-12-21): every value the
+  // prototype showed might need adjusting, so an issue can be tuned by hand
+  // and the defaults changed after longer use. Sent to the sending side
+  // where it's that side's to apply. Defaults are the prototype's.
+  double mBufferMs {300};        // the playout buffer
+  double mMaxBufferMs {1000};    // network stalls grow it up to this
+  double mUnderrunStepMs {100};  // how much one stall adds
+  double mMaxRatePpm {1000};     // the fastest the playback rate is corrected
+  double mSoundDelayMs {0};      // positive plays the sound later than the picture
+  bool mHeadsetTiming {true};    // time pictures to the headset's display (SM-12)
+  int mMeanMbps {20};            // the picture's average bitrate
+  int mPeakMbps {40};            // and its peak
+  double mKeyframeSeconds {2.0}; // a full picture at least this often
+  int mMaxWidth {0};             // the widest picture sent; 0: the window's own
+  int mSilenceAfterMs {100};     // the sending side fills a silence this long
+  double mReleaseAfterSeconds {10};// held input is let go after this long with nothing new
+  // Sending side, Fine tuning: the receiving PC's address, only if it isn't
+  // found by itself ("192.168.1.20" or "192.168.1.20:50160")
+  std::wstring mAddress;
+
+  bool operator==(const StreamConfig&) const = default;
+};
 
 struct PanelDefinition {
   uint64_t mID {0};
@@ -41,6 +87,8 @@ struct PanelDefinition {
   // Turning pages by hand (M8d, ADR-050): a tap at an edge, a flick
   bool mPageEdgeTaps {true};
   bool mPageFlicks {true};
+  // Streams (ADR-053)
+  StreamConfig mStream;
   bool mEnabled {true};
   // LOCAL space: seated, origin at the head when the view was last recentered
   float mPosition[3] {0, 0, -0.6f};
@@ -86,7 +134,7 @@ struct PanelDefinition {
   // Same content (a new source isn't needed if only placement changed)
   bool SameContent(const PanelDefinition& other) const noexcept {
     return mKind == other.mKind && mAnimated == other.mAnimated && mWindow == other.mWindow
-      && mDocumentPath == other.mDocumentPath;
+      && mDocumentPath == other.mDocumentPath && mStream.mRole == other.mStream.mRole && mStream.mLink == other.mStream.mLink;
   }
   // Same pixels apart from the content (a change means a redraw)
   bool SameLook(const PanelDefinition& other) const noexcept {
@@ -142,6 +190,18 @@ PanelDefinition NewWindowPanel(const WindowUtil::WindowInfo& window, std::size_t
 // A new panel for a document (a file or a folder), in the same grid as
 // windows: `existingPanels` is how many windows and documents there are
 PanelDefinition NewDocumentPanel(const std::wstring& path, std::size_t existingPanels);
+// A new stream panel (ADR-053): neither sending nor receiving yet, in the
+// same grid as windows
+PanelDefinition NewStreamPanel(std::size_t existingPanels);
+inline bool IsSendingStream(const PanelDefinition& panel) noexcept {
+  return panel.mKind == PanelKind::Stream && panel.mStream.mRole == StreamRole::Sending;
+}
+inline bool IsReceivingStream(const PanelDefinition& panel) noexcept {
+  return panel.mKind == PanelKind::Stream && panel.mStream.mRole == StreamRole::Receiving;
+}
+// Lite mode (ADR-053): at least one panel, and every panel a sending stream
+bool OnlySendingStreams(const std::vector<PanelDefinition>& panels) noexcept;
+
 // A document panel's name until it's renamed: the file's name without its
 // extension, or the folder's
 std::wstring DocumentPanelName(const std::wstring& path);

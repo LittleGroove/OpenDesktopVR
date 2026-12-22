@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Robert McGough
+//
+// Streams (ADR-053, doc 16): every stream panel's link, in one place. It
+// keeps this computer's key, answers pairing and sessions while a receiving
+// panel exists (the listener and discovery), runs a sender for each linked
+// sending panel and a receiver for each receiving panel, and hands changes
+// to the links (made, unlinked, an address that answered) to the UI thread,
+// which owns the panels.
+#pragma once
+
+#include <OpenDesktopVR/HostPanel.hpp>
+#include <OpenDesktopVR/StreamLink.hpp>
+#include <OpenDesktopVR/StreamNet.hpp>
+#include <OpenDesktopVR/StreamProtocol.hpp>
+#include <OpenDesktopVR/StreamReceiver.hpp>
+#include <OpenDesktopVR/StreamSender.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace OpenDesktopVR::Streams {
+
+using Host::IsReceivingStream;
+using Host::IsSendingStream;
+using Host::PanelDefinition;
+using Host::PanelKind;
+
+class DiscoveryResponder;
+
+class StreamService {
+ public:
+  struct Options {
+    std::filesystem::path mKeyFile;// this computer's key (the data folder's streams-key.bin)
+    uint16_t mPort {DefaultPort};
+    // Tests: this computer's loopback, no broadcasts, no firewall
+    bool mTestInstance {false};
+    bool mLogInput {false};  // tests: input reported, not sent
+    bool mSilent {false};    // tests: sound written as silence
+    bool mTestSource {false};// tests: senders send flashes and beeps, not a window
+    std::filesystem::path mProgram;// for the firewall rule
+    // Posts to the UI thread: TakeUpdates and repaint (never waits)
+    std::function<void()> mNotifyUi;
+    // The renderer's graphics card
+    std::function<std::optional<LUID>()> mRenderAdapter;
+    // When a picture made ready now will be seen in the headset (QPC, 100 ns)
+    std::function<std::optional<int64_t>()> mSeenAt;
+    // The app helper's lease that keeps a covered browser drawing (CT-3)
+    std::function<std::shared_ptr<void>(uint64_t panel, HWND window)> mKeepPainting;
+    // A receiving panel's other side has a text box focused (the keyboard)
+    std::function<void(uint64_t panel, const RemoteText& text)> mText;
+  };
+  explicit StreamService(Options options);
+  ~StreamService();
+  StreamService(const StreamService&) = delete;
+  StreamService& operator=(const StreamService&) = delete;
+
+  bool Ready() const noexcept {
+    return mKey.has_value();
+  }
+  const std::wstring& ComputerName() const noexcept {
+    return mComputerName;
+  }
+
+  // UI thread: the active profile's panels (all of them; streams are picked out)
+  void SetPanels(const std::vector<PanelDefinition>& panels);
+  // UI thread: whether a receiving panel shows now (PN-6); its sound may mute
+  void SetShown(uint64_t panel, bool shown);
+
+  // Changes to stream panels, for the UI thread to apply and save
+  struct PanelUpdate {
+    uint64_t mPanel {0};
+    std::function<void(PanelDefinition&)> mApply;
+  };
+  std::vector<PanelUpdate> TakeUpdates();
+
+  // ---- Pairing (SM-6)
+  // Receiving: the code for this panel, opened if needed (the panel's page,
+  // and the panel's card, show it). Nullopt while locked or not ready.
+  std::optional<std::string> PairingCode(uint64_t panel);
+  std::chrono::seconds PairingSecondsLeft() const;
+  bool PairingLocked() const;
+  // Sending: pair with the receiving PC showing `code` (in the background)
+  void Pair(uint64_t panel, std::string code);
+  // What the last pairing try said ("" while none)
+  std::wstring PairState(uint64_t panel) const;
+  bool PairingRunning(uint64_t panel) const;
+
+  // Removing a panel: tells the other side, if it's connected
+  void Unlink(uint64_t panel);
+
+  // Receiving panels: what they show, and input for the sending side
+  std::shared_ptr<StreamReceiver> ReceiverFor(uint64_t panel) const;
+  void Input(uint64_t panel, const InputEvent& event);
+
+  // For the panel's card and page
+  std::wstring Describe(uint64_t panel) const;
+  bool Connected(uint64_t panel) const;
+  // A sending panel is streaming now (updates wait, SM-11)
+  bool Streaming() const;
+
+  // ---- The firewall rule (the only administrator step, SM-8)
+  enum class Firewall { Unknown, Present, Missing, Asking, Refused };
+  Firewall FirewallState() const;
+  // Checks again (in the background)
+  void CheckFirewall();
+  // Asks Windows (an administrator prompt) to add the rule, in the background
+  void AllowStreams();
+
+ private:
+  struct PairJob;
+  void StartListening();
+  void StopListening();
+  void Listen();
+  void Queue(uint64_t panel, std::function<void(PanelDefinition&)> apply);
+  SenderConfig SenderConfigFor(const PanelDefinition& panel) const;
+  ReceiverSettings ReceiverSettingsFor(const PanelDefinition& panel) const;
+  std::optional<PanelDefinition> PanelLocked(uint64_t panel) const;
+
+  Options mOptions;
+  Winsock mWinsock;
+  std::optional<Crypto::KeyPair> mKey;
+  std::wstring mComputerName;
+  mutable PairingDesk mDesk;
+
+  mutable std::mutex mMutex;
+  std::map<uint64_t, PanelDefinition> mPanels;// the active stream panels
+  std::map<uint64_t, std::unique_ptr<StreamSender>> mSenders;
+  std::map<uint64_t, std::string> mSenderLinks;// the link each sender was made for
+  std::map<uint64_t, std::shared_ptr<StreamReceiver>> mReceivers;
+  std::map<uint64_t, std::shared_ptr<PairJob>> mPairJobs;
+  std::vector<PanelUpdate> mUpdates;
+
+  // Listening (while a receiving panel exists)
+  std::mutex mListenMutex;
+  Socket mListener;
+  std::unique_ptr<DiscoveryResponder> mDiscovery;
+  std::thread mListenThread;
+  std::atomic<bool> mListenStop {false};
+  std::atomic<int> mHandshakes {0};
+
+  mutable std::mutex mFirewallMutex;
+  Firewall mFirewall {Firewall::Unknown};
+  std::thread mFirewallThread;
+};
+
+}// namespace OpenDesktopVR::Streams

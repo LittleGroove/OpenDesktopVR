@@ -5,6 +5,7 @@
 #include <OpenDesktopVR/StringUtil.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <format>
 
@@ -70,6 +71,80 @@ std::optional<uint32_t> ParseColor(const std::string& text) {
   return value;
 }
 
+// Streams (ADR-053): the stream block. Untrusted (hand-edited files):
+// numbers are brought into range, not refused.
+StreamConfig StreamFromJson(const Json& json) {
+  StreamConfig stream;
+  const auto role = JsonUtil::GetOr<std::string>(json, "role", "");
+  stream.mRole = role == "sending" ? StreamRole::Sending : role == "receiving" ? StreamRole::Receiving : StreamRole::Unset;
+  const auto hex = [&](const char* key, std::size_t size) {
+    auto text = JsonUtil::GetOr<std::string>(json, key, "");
+    const bool ok = text.size() == size && std::ranges::all_of(text, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+    return ok ? text : std::string {};
+  };
+  stream.mLink = hex("link", 32);
+  stream.mPeerKey = hex("peerKey", 64);
+  stream.mPeerName = StringUtil::Widen(JsonUtil::GetOr<std::string>(json, "peerName", "").substr(0, 200));
+  stream.mPeerAddress = JsonUtil::GetOr<std::string>(json, "peerAddress", "").substr(0, 64);
+  stream.mUnlinked = JsonUtil::GetOr<bool>(json, "unlinked", false);
+  stream.mReceiverPanelName = StringUtil::Widen(JsonUtil::GetOr<std::string>(json, "receiverPanelName", "").substr(0, 200));
+  const auto number = [&](const Json& from, const char* key, double fallback, double low, double high) {
+    const double value = JsonUtil::GetOr<double>(from, key, fallback);
+    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+  };
+  stream.mVolume = static_cast<float>(number(json, "volume", 1.0, 0.0, 1.0));
+  stream.mMuted = JsonUtil::GetOr<bool>(json, "muted", false);
+  stream.mMuteWhileHidden = JsonUtil::GetOr<bool>(json, "muteWhileHidden", false);
+  const auto tuning = JsonUtil::GetOr<Json>(json, "tuning", Json::object());
+  const StreamConfig defaults;
+  stream.mBufferMs = number(tuning, "bufferMs", defaults.mBufferMs, 50, 3000);
+  stream.mMaxBufferMs = number(tuning, "maxBufferMs", defaults.mMaxBufferMs, 50, 5000);
+  stream.mUnderrunStepMs = number(tuning, "underrunStepMs", defaults.mUnderrunStepMs, 0, 1000);
+  stream.mMaxRatePpm = number(tuning, "maxRatePpm", defaults.mMaxRatePpm, 0, 5000);
+  stream.mSoundDelayMs = number(tuning, "soundDelayMs", defaults.mSoundDelayMs, -1000, 1000);
+  stream.mHeadsetTiming = JsonUtil::GetOr<bool>(tuning, "headsetTiming", defaults.mHeadsetTiming);
+  stream.mMeanMbps = static_cast<int>(number(tuning, "meanMbps", defaults.mMeanMbps, 2, 60));
+  stream.mPeakMbps = static_cast<int>(number(tuning, "peakMbps", defaults.mPeakMbps, 2, 80));
+  stream.mKeyframeSeconds = number(tuning, "keyframeSeconds", defaults.mKeyframeSeconds, 0.5, 10);
+  stream.mMaxWidth = static_cast<int>(number(tuning, "maxWidth", defaults.mMaxWidth, 0, 8192));
+  stream.mSilenceAfterMs = static_cast<int>(number(tuning, "silenceAfterMs", defaults.mSilenceAfterMs, 30, 2000));
+  stream.mReleaseAfterSeconds = number(tuning, "releaseAfterSeconds", defaults.mReleaseAfterSeconds, 1, 120);
+  stream.mAddress = StringUtil::Widen(JsonUtil::GetOr<std::string>(json, "address", "").substr(0, 64));
+  return stream;
+}
+
+Json StreamToJson(const StreamConfig& stream) {
+  const char* role = stream.mRole == StreamRole::Sending ? "sending" : stream.mRole == StreamRole::Receiving ? "receiving" : "unset";
+  return Json {
+    {"role", role},
+    {"link", stream.mLink},
+    {"peerKey", stream.mPeerKey},
+    {"peerName", StringUtil::Narrow(stream.mPeerName)},
+    {"peerAddress", stream.mPeerAddress},
+    {"unlinked", stream.mUnlinked},
+    {"receiverPanelName", StringUtil::Narrow(stream.mReceiverPanelName)},
+    {"volume", stream.mVolume},
+    {"muted", stream.mMuted},
+    {"muteWhileHidden", stream.mMuteWhileHidden},
+    {"address", StringUtil::Narrow(stream.mAddress)},
+    {"tuning",
+      Json {
+        {"bufferMs", stream.mBufferMs},
+        {"maxBufferMs", stream.mMaxBufferMs},
+        {"underrunStepMs", stream.mUnderrunStepMs},
+        {"maxRatePpm", stream.mMaxRatePpm},
+        {"soundDelayMs", stream.mSoundDelayMs},
+        {"headsetTiming", stream.mHeadsetTiming},
+        {"meanMbps", stream.mMeanMbps},
+        {"peakMbps", stream.mPeakMbps},
+        {"keyframeSeconds", stream.mKeyframeSeconds},
+        {"maxWidth", stream.mMaxWidth},
+        {"silenceAfterMs", stream.mSilenceAfterMs},
+        {"releaseAfterSeconds", stream.mReleaseAfterSeconds},
+      }},
+  };
+}
+
 std::optional<PanelDefinition> FromJson(const Json& json) noexcept {
   try {
     if (!json.is_object()) {
@@ -116,6 +191,13 @@ std::optional<PanelDefinition> FromJson(const Json& json) noexcept {
       // Turning pages by hand (M8d): both on unless turned off
       panel.mPageEdgeTaps = JsonUtil::GetOr<bool>(document, "edgeTaps", true);
       panel.mPageFlicks = JsonUtil::GetOr<bool>(document, "flicks", true);
+    } else if (kind == "stream") {
+      panel.mKind = PanelKind::Stream;
+      panel.mStream = StreamFromJson(JsonUtil::GetOr<Json>(json, "stream", Json::object()));
+      // The sending side's window, chosen like a window panel's
+      if (const auto rule = WindowMatch::FromJson(JsonUtil::GetOr<Json>(json, "window", Json {}))) {
+        panel.mWindow = *rule;
+      }
     } else {
       return std::nullopt;// a kind this version doesn't have: skipped, kept on disk
     }
@@ -213,11 +295,22 @@ Json ToJson(const PanelDefinition& panel) {
     document["flicks"] = panel.mPageFlicks;
     json.erase("animated");
     json.erase("window");
+  } else if (panel.mKind == PanelKind::Stream) {
+    json["kind"] = "stream";
+    json["stream"] = StreamToJson(panel.mStream);
+    if (panel.mWindow == WindowMatch::Rule {}) {
+      json.erase("window");
+    } else {
+      json["window"] = WindowMatch::ToJson(panel.mWindow);
+    }
+    json.erase("animated");
+    json.erase("document");
   } else {
     json["kind"] = "testPattern";
     json["animated"] = panel.mAnimated;
     json.erase("window");
     json.erase("document");
+    json.erase("stream");
   }
   json["position"] = Json::array({panel.mPosition[0], panel.mPosition[1], panel.mPosition[2]});
   json["faceOrigin"] = panel.mFaceOrigin;

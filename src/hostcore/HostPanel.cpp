@@ -80,6 +80,20 @@ PanelDefinition NewDocumentPanel(const std::wstring& path, std::size_t existingP
   return panel;
 }
 
+PanelDefinition NewStreamPanel(std::size_t existingPanels) {
+  PanelDefinition panel;
+  panel.mID = NewPanelID();
+  PlaceInGrid(panel, existingPanels);
+  panel.mName = L"Stream";
+  panel.mKind = PanelKind::Stream;
+  panel.mWidthMeters = 0.45f;
+  return panel;
+}
+
+bool OnlySendingStreams(const std::vector<PanelDefinition>& panels) noexcept {
+  return !panels.empty() && std::ranges::all_of(panels, [](const PanelDefinition& panel) { return IsSendingStream(panel); });
+}
+
 std::wstring DocumentPanelName(const std::wstring& path) {
   const std::filesystem::path file {path};
   std::error_code error;

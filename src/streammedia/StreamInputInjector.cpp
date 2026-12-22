@@ -252,8 +252,8 @@ void InputInjector::Handle(const InputEvent& message) {
   mLastInput = Clock::QpcNow();
   if (!mAnnounced) {
     mAnnounced = true;
-    ReportLine(mLogOnly ? L"Input from the viewer arrived (logged only: --log-input)."
-                                 : L"Remote control: the viewer's clicks and keys are now going to the streamed window.");
+    ReportLine(mLogOnly ? L"Input from the receiving side arrived (logged only, not sent)."
+                                 : L"Remote control: the receiving side's clicks and keys now go to the streamed window.");
   }
   switch (message.mKind) {
   case InputMove: {
@@ -343,8 +343,23 @@ void InputInjector::Handle(const InputEvent& message) {
     return;
   }
   case InputReleaseAll:
-    ReleaseAllLocked(L"the viewer let go");
+    ReleaseAllLocked(L"the receiving side let go");
     return;
+  case InputText: {
+    if (message.mScan == 0 || !InFront()) {
+      ++mStats.notInFront;
+      return;
+    }
+    INPUT inputs[2] {};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wScan = message.mScan;
+    inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    inputs[1] = inputs[0];
+    inputs[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+    Send(inputs, 2);
+    ++mStats.keys;
+    return;
+  }
   default:
     return;
   }

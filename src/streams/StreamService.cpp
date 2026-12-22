@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Robert McGough
+//
+// Streams (ADR-053, doc 16): the links of every stream panel.
+
+#include <OpenDesktopVR/StreamService.hpp>
+
+#include <OpenDesktopVR/Log.hpp>
+#include <OpenDesktopVR/Product.hpp>
+#include <OpenDesktopVR/StreamDiscovery.hpp>
+#include <OpenDesktopVR/StreamKeys.hpp>
+#include <OpenDesktopVR/StringUtil.hpp>
+#include <OpenDesktopVR/ThreadUtil.hpp>
+
+#include <algorithm>
+#include <format>
+
+namespace OpenDesktopVR::Streams {
+
+namespace {
+
+constexpr int HandshakeTimeoutMs = 5000;
+constexpr int MaxHandshakes = 4;// more at once are closed at once (SM-4)
+
+std::optional<Key32> KeyFromHex(const std::string& hex) {
+  Key32 key {};
+  return Crypto::FromHex(hex, key) ? std::optional<Key32> {key} : std::nullopt;
+}
+
+std::optional<LinkId> LinkFromHex(const std::string& hex) {
+  LinkId id {};
+  return ParseLinkId(hex, id) ? std::optional<LinkId> {id} : std::nullopt;
+}
+
+bool Linked(const PanelDefinition& panel) {
+  return !panel.mStream.mUnlinked && LinkFromHex(panel.mStream.mLink) && KeyFromHex(panel.mStream.mPeerKey);
+}
+
+std::wstring CodeText(const std::string& code) {
+  return code.size() == 6 ? StringUtil::Widen(code.substr(0, 3) + " " + code.substr(3)) : StringUtil::Widen(code);
+}
+
+}// namespace
+
+struct StreamService::PairJob {
+  std::thread mThread;
+  std::wstring mState;
+  std::atomic<bool> mRunning {true};
+};
+
+StreamService::StreamService(Options options) : mOptions(std::move(options)), mComputerName(Streams::ComputerName()) {
+  if (!mWinsock.Ok()) {
+    Log::Warning("Streams: Windows' networking didn't start; streams are off");
+    return;
+  }
+  bool created = false;
+  mKey = LoadOrCreateMachineKey(mOptions.mKeyFile, created);
+  if (mKey) {
+    Log::Info("Streams: this computer's key {} ({}); port {}", Crypto::Fingerprint(mKey->mPublic), created ? "made now" : "kept",
+      mOptions.mPort);
+  }
+  if (mOptions.mTestInstance) {
+    mFirewall = Firewall::Present;// tests never touch the real firewall (SM-8)
+  }
+}
+
+StreamService::~StreamService() {
+  StopListening();
+  std::map<uint64_t, std::unique_ptr<StreamSender>> senders;
+  std::map<uint64_t, std::shared_ptr<StreamReceiver>> receivers;
+  std::map<uint64_t, std::shared_ptr<PairJob>> jobs;
+  {
+    std::scoped_lock lock(mMutex);
+    senders.swap(mSenders);
+    receivers.swap(mReceivers);
+    jobs.swap(mPairJobs);
+  }
+  senders.clear();
+  receivers.clear();
+  for (auto& [id, job]: jobs) {
+    if (job->mThread.joinable()) {
+      job->mThread.join();
+    }
+  }
+  if (mFirewallThread.joinable()) {
+    mFirewallThread.join();
+  }
+}
+
+// ---- Panels ------------------------------------------------------------------
+
+SenderConfig StreamService::SenderConfigFor(const PanelDefinition& panel) const {
+  SenderConfig config;
+  config.mPanel = panel.mID;
+  config.mLink = LinkFromHex(panel.mStream.mLink).value_or(LinkId {});
+  config.mReceiverKey = KeyFromHex(panel.mStream.mPeerKey).value_or(Key32 {});
+  config.mReceiverName = panel.mStream.mPeerName;
+  Endpoint endpoint;
+  if (ParseEndpoint(StringUtil::Widen(panel.mStream.mPeerAddress), endpoint, mOptions.mPort)) {
+    config.mLastAddress = endpoint;
+  }
+  if (!panel.mStream.mAddress.empty() && ParseEndpoint(panel.mStream.mAddress, endpoint, mOptions.mPort)) {
+    config.mAddress = endpoint;
+  }
+  config.mWindow = panel.mWindow;
+  config.mPort = mOptions.mPort;
+  config.mAllowLoopback = mOptions.mTestInstance;
+  config.mBroadcast = !mOptions.mTestInstance;
+  config.mLogInput = mOptions.mLogInput;
+  config.mTestSource = mOptions.mTestSource;
+  return config;
+}
+
+ReceiverSettings StreamService::ReceiverSettingsFor(const PanelDefinition& panel) const {
+  const auto& stream = panel.mStream;
+  ReceiverSettings settings;
+  settings.mPlayer.mStartBufferMs = stream.mBufferMs;
+  settings.mPlayer.mMaxBufferMs = stream.mMaxBufferMs;
+  settings.mPlayer.mUnderrunStepMs = stream.mUnderrunStepMs;
+  settings.mPlayer.mMaxRatePpm = stream.mMaxRatePpm;
+  settings.mSoundDelayMs = stream.mSoundDelayMs;
+  settings.mHeadsetTiming = stream.mHeadsetTiming;
+  settings.mVolume = stream.mVolume;
+  settings.mMuted = stream.mMuted;
+  settings.mMuteWhileHidden = stream.mMuteWhileHidden;
+  settings.mTuning.mMeanMbps = stream.mMeanMbps;
+  settings.mTuning.mPeakMbps = stream.mPeakMbps;
+  settings.mTuning.mKeyframeSeconds = stream.mKeyframeSeconds;
+  settings.mTuning.mMaxWidth = stream.mMaxWidth;
+  settings.mTuning.mMaxFps = panel.mMaxUpdatesPerSecond;
+  settings.mTuning.mSilenceAfterMs = stream.mSilenceAfterMs;
+  settings.mTuning.mReleaseAfterSeconds = stream.mReleaseAfterSeconds;
+  settings.mPanelName = panel.mName;
+  return settings;
+}
+
+void StreamService::SetPanels(const std::vector<PanelDefinition>& panels) {
+  if (!mKey) {
+    return;
+  }
+  // Workers going away are destroyed after the lock: their threads may be
+  // calling back into this service
+  std::vector<std::unique_ptr<StreamSender>> oldSenders;
+  std::vector<std::shared_ptr<StreamReceiver>> oldReceivers;
+  bool anyReceiving = false;
+  {
+    std::scoped_lock lock(mMutex);
+    std::map<uint64_t, PanelDefinition> active;
+    for (const auto& panel: panels) {
+      if (panel.mKind == PanelKind::Stream && panel.mEnabled) {
+        active[panel.mID] = panel;
+      }
+    }
+    mPanels = active;
+    for (auto it = mSenders.begin(); it != mSenders.end();) {
+      const auto panel = active.find(it->first);
+      // A new link (linked again) needs a new sender
+      const bool keep = panel != active.end() && IsSendingStream(panel->second) && Linked(panel->second)
+        && panel->second.mStream.mLink == mSenderLinks[it->first];
+      if (!keep) {
+        oldSenders.push_back(std::move(it->second));
+        mSenderLinks.erase(it->first);
+        it = mSenders.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = mReceivers.begin(); it != mReceivers.end();) {
+      const auto panel = active.find(it->first);
+      if (panel == active.end() || !IsReceivingStream(panel->second)) {
+        oldReceivers.push_back(std::move(it->second));
+        it = mReceivers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (const auto& [id, panel]: active) {
+      if (IsSendingStream(panel) && Linked(panel)) {
+        const auto config = SenderConfigFor(panel);
+        if (const auto sender = mSenders.find(id); sender != mSenders.end()) {
+          sender->second->SetConfig(config);
+        } else {
+          StreamSender::Hooks hooks;
+          hooks.mKeepPainting = mOptions.mKeepPainting;
+          hooks.mAddressWorked = [this](uint64_t panelID, const Endpoint& address) {
+            const auto text = StringUtil::Narrow(EndpointText(address));
+            Queue(panelID, [text](PanelDefinition& definition) { definition.mStream.mPeerAddress = text; });
+          };
+          hooks.mNames = [this](uint64_t panelID, const std::wstring& panelName, const std::wstring& computerName) {
+            Queue(panelID, [panelName, computerName](PanelDefinition& definition) {
+              if (!panelName.empty()) {
+                definition.mStream.mReceiverPanelName = panelName;
+              }
+              if (!computerName.empty()) {
+                definition.mStream.mPeerName = computerName;
+              }
+            });
+          };
+          hooks.mUnlinked = [this](uint64_t panelID) {
+            Queue(panelID, [](PanelDefinition& definition) { definition.mStream.mUnlinked = true; });
+          };
+          hooks.mChanged = mOptions.mNotifyUi;
+          mSenders[id] = std::make_unique<StreamSender>(*mKey, mComputerName, config, std::move(hooks));
+          mSenderLinks[id] = panel.mStream.mLink;
+        }
+      } else if (IsReceivingStream(panel)) {
+        anyReceiving = true;
+        const auto settings = ReceiverSettingsFor(panel);
+        if (const auto receiver = mReceivers.find(id); receiver != mReceivers.end()) {
+          receiver->second->SetSettings(settings);
+        } else {
+          StreamReceiver::Hooks hooks;
+          hooks.mAdapter = mOptions.mRenderAdapter;
+          hooks.mSeenAt = mOptions.mSeenAt;
+          hooks.mText = mOptions.mText;
+          hooks.mUnlinked = [this](uint64_t panelID) {
+            Queue(panelID, [](PanelDefinition& definition) { definition.mStream.mUnlinked = true; });
+          };
+          hooks.mSilent = mOptions.mSilent;
+          mReceivers[id] = std::make_shared<StreamReceiver>(id, settings, std::move(hooks));
+        }
+      }
+    }
+  }
+  oldSenders.clear();
+  oldReceivers.clear();
+  if (anyReceiving) {
+    StartListening();
+  } else {
+    StopListening();
+  }
+}
+
+void StreamService::SetShown(uint64_t panel, bool shown) {
+  std::shared_ptr<StreamReceiver> receiver;
+  {
+    std::scoped_lock lock(mMutex);
+    if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
+      receiver = it->second;
+    }
+  }
+  if (receiver) {
+    receiver->SetShown(shown);
+  }
+}
+
+void StreamService::Queue(uint64_t panel, std::function<void(PanelDefinition&)> apply) {
+  {
+    std::scoped_lock lock(mMutex);
+    // The snapshot first, so a session right after (a new link) finds it
+    if (const auto it = mPanels.find(panel); it != mPanels.end()) {
+      apply(it->second);
+    }
+    mUpdates.push_back({panel, std::move(apply)});
+  }
+  if (mOptions.mNotifyUi) {
+    mOptions.mNotifyUi();
+  }
+}
+
+std::vector<StreamService::PanelUpdate> StreamService::TakeUpdates() {
+  std::scoped_lock lock(mMutex);
+  std::vector<PanelUpdate> updates;
+  updates.swap(mUpdates);
+  return updates;
+}
+
+std::optional<PanelDefinition> StreamService::PanelLocked(uint64_t panel) const {
+  const auto it = mPanels.find(panel);
+  return it == mPanels.end() ? std::nullopt : std::optional<PanelDefinition> {it->second};
+}
+
+// ---- Listening (the receiving side) -------------------------------------------
+
+void StreamService::StartListening() {
+  std::scoped_lock lock(mListenMutex);
+  if (mListener.Valid() || !mKey) {
+    return;
+  }
+  in_addr any {};
+  if (mOptions.mTestInstance) {
+    any = Loopback();
+  }
+  int error = 0;
+  mListener = Streams::Listen(any, mOptions.mPort, error);
+  if (!mListener.Valid()) {
+    Log::Warning("Streams: can't wait for sending computers on port {}: {}", mOptions.mPort, SocketErrorText(error));
+    return;
+  }
+  mDiscovery = std::make_unique<DiscoveryResponder>(any, mOptions.mPort, [this] {
+    DiscoveryInfo info;
+    info.mFingerprint = Crypto::Fingerprint(mKey->mPublic);
+    info.mPairingOpen = mDesk.IsOpen();
+    info.mTcpPort = mOptions.mPort;
+    return info;
+  }, mOptions.mTestInstance);
+  if (!mDiscovery->Running()) {
+    Log::Warning("Streams: discovery couldn't start ({}); sending computers need this PC's address", mDiscovery->Error());
+  }
+  mListenStop = false;
+  mListenThread = std::thread([this] {
+    ThreadUtil::SetCurrentThreadName(L"Stream listen");
+    ThreadUtil::CatchAll("stream listen", [this] { Listen(); });
+  });
+  Log::Info("Streams: waiting for sending computers on port {}", mOptions.mPort);
+}
+
+void StreamService::StopListening() {
+  std::scoped_lock lock(mListenMutex);
+  if (!mListener.Valid() && !mListenThread.joinable()) {
+    return;
+  }
+  mListenStop = true;
+  mListener.Close();
+  if (mListenThread.joinable()) {
+    mListenThread.join();
+  }
+  mDiscovery.reset();
+  Log::Info("Streams: no receiving panel; stopped waiting for sending computers");
+}
+
+void StreamService::Listen() {
+  AcceptHandlers handlers;
+  handlers.mDecide = [this](const Key32& caller, const SessionHello& hello) {
+    SessionReply reply;
+    reply.mName = mComputerName;
+    reply.mStatus = SessionStatus::Unlinked;
+    const auto link = LinkIdText(hello.mLink);
+    const auto key = Crypto::ToHex(caller);
+    std::scoped_lock lock(mMutex);
+    for (const auto& [id, panel]: mPanels) {
+      if (IsReceivingStream(panel) && !panel.mStream.mUnlinked && panel.mStream.mLink == link && panel.mStream.mPeerKey == key) {
+        reply.mStatus = SessionStatus::Ok;
+        reply.mPanel = panel.mName;
+        break;
+      }
+    }
+    return reply;
+  };
+  handlers.mSession = [this](std::unique_ptr<SecureChannel> channel, const Key32& caller, const SessionHello& hello) {
+    const auto link = LinkIdText(hello.mLink);
+    const auto key = Crypto::ToHex(caller);
+    std::shared_ptr<StreamReceiver> receiver;
+    uint64_t panelID = 0;
+    bool renamed = false;
+    {
+      std::scoped_lock lock(mMutex);
+      for (const auto& [id, panel]: mPanels) {
+        if (IsReceivingStream(panel) && panel.mStream.mLink == link && panel.mStream.mPeerKey == key) {
+          panelID = id;
+          renamed = !hello.mName.empty() && hello.mName != panel.mStream.mPeerName;
+          if (const auto it = mReceivers.find(id); it != mReceivers.end()) {
+            receiver = it->second;
+          }
+          break;
+        }
+      }
+    }
+    if (renamed) {
+      const auto name = hello.mName;
+      Queue(panelID, [name](PanelDefinition& definition) { definition.mStream.mPeerName = name; });
+    }
+    if (receiver) {
+      receiver->Attach(std::move(channel), hello.mName);
+      if (mOptions.mNotifyUi) {
+        mOptions.mNotifyUi();
+      }
+    }
+  };
+  handlers.mPaired = [this](uint64_t panel, const PairDetails& sender) -> std::optional<PairDetails> {
+    PairDetails mine;
+    {
+      std::scoped_lock lock(mMutex);
+      const auto definition = PanelLocked(panel);
+      if (!definition || !IsReceivingStream(*definition)) {
+        return std::nullopt;
+      }
+      mine.mPanel = definition->mName;
+    }
+    mine.mName = mComputerName;
+    mine.mLink = NewLinkId();
+    mine.mApp = std::string(Product::Version);
+    const auto link = LinkIdText(mine.mLink);
+    const auto key = Crypto::ToHex(sender.mKey);
+    const auto name = sender.mName;
+    Log::Info("Streams: linked panel {:016x} with '{}'", panel, StringUtil::Narrow(name));
+    Queue(panel, [link, key, name](PanelDefinition& definition) {
+      definition.mStream.mLink = link;
+      definition.mStream.mPeerKey = key;
+      definition.mStream.mPeerName = name;
+      definition.mStream.mUnlinked = false;
+    });
+    return mine;
+  };
+  std::vector<std::thread> connections;
+  while (!mListenStop) {
+    fd_set readable;
+    FD_ZERO(&readable);
+    const SOCKET listener = mListener.Get();
+    if (listener == INVALID_SOCKET) {
+      break;
+    }
+    FD_SET(listener, &readable);
+    timeval tick {0, 200'000};
+    const int ready = select(0, &readable, nullptr, nullptr, &tick);
+    if (ready <= 0) {
+      continue;
+    }
+    sockaddr_in from {};
+    int fromSize = sizeof(from);
+    Socket connection {accept(listener, reinterpret_cast<sockaddr*>(&from), &fromSize)};
+    if (!connection.Valid()) {
+      continue;
+    }
+    if (from.sin_family != AF_INET || !IsHomePeer(from.sin_addr, mOptions.mTestInstance)) {
+      Log::Info("Streams: refused a connection from {} (not on this home network)", StringUtil::Narrow(AddressText(from.sin_addr)));
+      continue;
+    }
+    if (mHandshakes >= MaxHandshakes) {
+      continue;// closed at once: too many at a time
+    }
+    ++mHandshakes;
+    connections.emplace_back([this, handlers, socket = std::move(connection)]() mutable {
+      ThreadUtil::SetCurrentThreadName(L"Stream handshake");
+      ThreadUtil::CatchAll("stream handshake", [&] { AcceptConnection(std::move(socket), *mKey, mDesk, handlers, HandshakeTimeoutMs); });
+      --mHandshakes;
+    });
+    // Keep the list short: join the ones that are done
+    if (connections.size() > 16) {
+      for (auto& thread: connections) {
+        if (thread.joinable()) {
+          thread.join();
+        }
+      }
+      connections.clear();
+    }
+  }
+  for (auto& thread: connections) {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+}
+
+// ---- Pairing -----------------------------------------------------------------------
+
+std::optional<std::string> StreamService::PairingCode(uint64_t panel) {
+  if (!mKey || mDesk.IsLocked()) {
+    return std::nullopt;
+  }
+  return mDesk.Open(panel);
+}
+
+std::chrono::seconds StreamService::PairingSecondsLeft() const {
+  const auto left = mDesk.Expiry() - std::chrono::steady_clock::now();
+  return std::max(std::chrono::seconds(0), std::chrono::duration_cast<std::chrono::seconds>(left));
+}
+
+bool StreamService::PairingLocked() const {
+  return mDesk.IsLocked();
+}
+
+void StreamService::Pair(uint64_t panel, std::string code) {
+  if (!mKey) {
+    return;
+  }
+  std::shared_ptr<PairJob> job;
+  std::wstring address;
+  {
+    std::scoped_lock lock(mMutex);
+    auto& slot = mPairJobs[panel];
+    if (slot && slot->mRunning) {
+      return;
+    }
+    if (slot && slot->mThread.joinable()) {
+      slot->mThread.join();
+    }
+    slot = std::make_shared<PairJob>();
+    job = slot;
+    if (const auto definition = PanelLocked(panel)) {
+      address = definition->mStream.mAddress;
+    }
+  }
+  job->mThread = std::thread([this, job, panel, code, address] {
+    ThreadUtil::SetCurrentThreadName(L"Stream pairing");
+    ThreadUtil::CatchAll("stream pairing", [&] {
+      const auto say = [&](std::wstring text) {
+        {
+          std::scoped_lock lock(mMutex);
+          job->mState = std::move(text);
+        }
+        if (mOptions.mNotifyUi) {
+          mOptions.mNotifyUi();
+        }
+      };
+      say(L"Looking for the receiving PC...");
+      std::vector<Endpoint> candidates;
+      Endpoint chosen;
+      if (!address.empty() && ParseEndpoint(address, chosen, mOptions.mPort)) {
+        candidates.push_back(chosen);
+      }
+      std::vector<in_addr> extra;
+      if (mOptions.mTestInstance) {
+        extra.push_back(Loopback());
+      }
+      for (const auto& reply: Discover(mOptions.mPort, "", 900, extra, mOptions.mTestInstance, !mOptions.mTestInstance)) {
+        if (reply.mPairingOpen && std::ranges::find(candidates, reply.mEndpoint) == candidates.end()) {
+          candidates.push_back(reply.mEndpoint);
+        }
+      }
+      if (candidates.empty()) {
+        say(L"No receiving PC with a code showing was found. Open the receiving panel's page there, or set its address under Fine tuning.");
+        return;
+      }
+      PairDetails mine;
+      mine.mKey = mKey->mPublic;
+      mine.mName = mComputerName;
+      mine.mApp = std::string(Product::Version);
+      bool sawWrongCode = false;
+      for (const auto& endpoint: candidates) {
+        PairDetails theirs;
+        std::string why;
+        const auto result = PairAsSender(endpoint, code, mine, theirs, HandshakeTimeoutMs, why);
+        Log::Info("Streams: pairing with {}: {}{}", StringUtil::Narrow(EndpointText(endpoint)), PairResultName(result),
+          why.empty() ? "" : " (" + why + ")");
+        if (result == PairResult::Paired) {
+          const auto link = LinkIdText(theirs.mLink);
+          const auto key = Crypto::ToHex(theirs.mKey);
+          const auto name = theirs.mName;
+          const auto panelName = theirs.mPanel;
+          const auto where = StringUtil::Narrow(EndpointText(endpoint));
+          Queue(panel, [link, key, name, panelName, where](PanelDefinition& definition) {
+            definition.mStream.mLink = link;
+            definition.mStream.mPeerKey = key;
+            definition.mStream.mPeerName = name;
+            definition.mStream.mReceiverPanelName = panelName;
+            definition.mStream.mPeerAddress = where;
+            definition.mStream.mUnlinked = false;
+          });
+          say(L"Linked to " + name);
+          return;
+        }
+        if (result == PairResult::WrongCode) {
+          sawWrongCode = true;
+        } else if (result == PairResult::Locked) {
+          say(L"Too many wrong codes: the receiving PC waits a minute before taking another.");
+          return;
+        } else if (result == PairResult::Version) {
+          say(L"The receiving PC runs another version of Open Desktop VR: update both.");
+          return;
+        }
+      }
+      say(sawWrongCode ? L"That code didn't match. Check the code on the receiving PC's panel and type it again."
+                       : L"The receiving PC didn't answer. Try again.");
+    });
+    job->mRunning = false;
+    if (mOptions.mNotifyUi) {
+      mOptions.mNotifyUi();
+    }
+  });
+}
+
+std::wstring StreamService::PairState(uint64_t panel) const {
+  std::scoped_lock lock(mMutex);
+  const auto it = mPairJobs.find(panel);
+  return it == mPairJobs.end() ? std::wstring {} : it->second->mState;
+}
+
+bool StreamService::PairingRunning(uint64_t panel) const {
+  std::scoped_lock lock(mMutex);
+  const auto it = mPairJobs.find(panel);
+  return it != mPairJobs.end() && it->second->mRunning;
+}
+
+void StreamService::Unlink(uint64_t panel) {
+  StreamSender* sender = nullptr;
+  std::shared_ptr<StreamReceiver> receiver;
+  {
+    std::scoped_lock lock(mMutex);
+    if (const auto it = mSenders.find(panel); it != mSenders.end()) {
+      sender = it->second.get();
+    }
+    if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
+      receiver = it->second;
+    }
+    if (sender) {
+      sender->SendUnlink();// quick: it only queues on an open link
+    }
+  }
+  if (receiver) {
+    receiver->SendUnlink();
+  }
+  mDesk.Close(panel);
+}
+
+// ---- What shows ----------------------------------------------------------------
+
+std::shared_ptr<StreamReceiver> StreamService::ReceiverFor(uint64_t panel) const {
+  std::scoped_lock lock(mMutex);
+  const auto it = mReceivers.find(panel);
+  return it == mReceivers.end() ? nullptr : it->second;
+}
+
+void StreamService::Input(uint64_t panel, const InputEvent& event) {
+  if (const auto receiver = ReceiverFor(panel)) {
+    receiver->Input(event);
+  }
+}
+
+bool StreamService::Connected(uint64_t panel) const {
+  std::scoped_lock lock(mMutex);
+  if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
+    return it->second->Connected();
+  }
+  if (const auto it = mSenders.find(panel); it != mSenders.end()) {
+    return it->second->Connected();
+  }
+  return false;
+}
+
+std::wstring StreamService::Describe(uint64_t panel) const {
+  if (!mKey) {
+    return L"Streams are off: this computer's key couldn't be made (see the log)";
+  }
+  std::shared_ptr<StreamReceiver> receiver;
+  std::optional<PanelDefinition> definition;
+  std::wstring sending;
+  {
+    std::scoped_lock lock(mMutex);
+    definition = PanelLocked(panel);
+    if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
+      receiver = it->second;
+    }
+    if (const auto it = mSenders.find(panel); it != mSenders.end()) {
+      sending = it->second->Describe();
+    }
+  }
+  if (!definition) {
+    return {};
+  }
+  const auto& stream = definition->mStream;
+  const auto peer = stream.mPeerName.empty() ? std::wstring(L"the other computer") : stream.mPeerName;
+  if (IsReceivingStream(*definition)) {
+    if (!Linked(*definition)) {
+      std::wstring text = stream.mUnlinked ? L"Unlinked by " + peer + L".\n" : L"";
+      if (mDesk.IsLocked()) {
+        return text + L"Too many wrong codes: wait a minute.";
+      }
+      if (const auto code = mDesk.CodeFor(panel)) {
+        return text + L"To link, on the sending computer choose Add a stream..., Sending, and type " + CodeText(*code);
+      }
+      return text + L"Open this panel's page in Open Desktop VR's settings for a code to link it";
+    }
+    return receiver ? receiver->Describe() : L"Waiting for " + peer;
+  }
+  if (IsSendingStream(*definition)) {
+    if (!Linked(*definition)) {
+      const auto state = PairState(panel);
+      if (stream.mUnlinked) {
+        return L"Unlinked by " + peer + L". Type a new code from a receiving panel to link again." + (state.empty() ? L"" : L"\n" + state);
+      }
+      return state.empty() ? L"Type the code the receiving PC's panel shows" : state;
+    }
+    return sending.empty() ? L"Linked to " + peer : sending;
+  }
+  return L"Choose sending or receiving";
+}
+
+bool StreamService::Streaming() const {
+  std::scoped_lock lock(mMutex);
+  return std::ranges::any_of(mSenders, [](const auto& sender) { return sender.second->Streaming(); });
+}
+
+// ---- The firewall rule ----------------------------------------------------------
+
+StreamService::Firewall StreamService::FirewallState() const {
+  std::scoped_lock lock(mFirewallMutex);
+  return mFirewall;
+}
+
+void StreamService::CheckFirewall() {
+  if (mOptions.mTestInstance) {
+    return;
+  }
+  std::scoped_lock lock(mFirewallMutex);
+  if (mFirewall == Firewall::Asking) {
+    return;
+  }
+  if (mFirewallThread.joinable()) {
+    mFirewallThread.join();
+  }
+  mFirewallThread = std::thread([this] {
+    ThreadUtil::CatchAll("stream firewall check", [this] {
+      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      const bool present = Streams::Firewall::RulesPresent(mOptions.mProgram, mOptions.mPort);
+      winrt::uninit_apartment();
+      {
+        std::scoped_lock lock(mFirewallMutex);
+        if (mFirewall != Firewall::Asking) {
+          mFirewall = present ? Firewall::Present : Firewall::Missing;
+        }
+      }
+      if (mOptions.mNotifyUi) {
+        mOptions.mNotifyUi();
+      }
+    });
+  });
+}
+
+void StreamService::AllowStreams() {
+  if (mOptions.mTestInstance) {
+    return;
+  }
+  std::scoped_lock lock(mFirewallMutex);
+  if (mFirewall == Firewall::Asking) {
+    return;
+  }
+  if (mFirewallThread.joinable()) {
+    mFirewallThread.join();
+  }
+  mFirewall = Firewall::Asking;
+  mFirewallThread = std::thread([this] {
+    ThreadUtil::CatchAll("stream firewall", [this] {
+      Log::Info("Streams: asking Windows to let other computers of this network stream here (an administrator prompt)");
+      const auto code = Streams::Firewall::RunElevated(mOptions.mProgram, std::format(L"--allow-streams {}", mOptions.mPort));
+      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      const bool present = Streams::Firewall::RulesPresent(mOptions.mProgram, mOptions.mPort);
+      winrt::uninit_apartment();
+      Log::Info("Streams: the firewall step {}; the rule is {}", code ? std::format("ended with {}", *code) : std::string("was declined"),
+        present ? "there" : "not there");
+      {
+        std::scoped_lock lock(mFirewallMutex);
+        mFirewall = present ? Firewall::Present : Firewall::Refused;
+      }
+      if (mOptions.mNotifyUi) {
+        mOptions.mNotifyUi();
+      }
+    });
+  });
+}
+
+}// namespace OpenDesktopVR::Streams

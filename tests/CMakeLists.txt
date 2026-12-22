@@ -24,6 +24,8 @@ odvr_test(streamlink-test SOURCES streamlink-test.cpp DEPS odvr::streamlink)
 # Streams' media (ADR-053): the encoder and decoder, the audio player's clock, the
 # capture's silence, input in log-only mode. Needs a GPU encoder and a sound output.
 odvr_test(streammedia-test SOURCES streammedia-test.cpp DEPS odvr::streammedia)
+# Streams end to end (ADR-053): two stream services on this computer's loopback
+odvr_test(streams-test SOURCES streams-test.cpp DEPS odvr::streams)
 
 # Layer logic, OpenXR helpers and registration (M1)
 odvr_test(layer-logic-test SOURCES layer-logic-test.cpp DEPS odvr::layerlogic odvr::xrutil)
@@ -300,7 +302,7 @@ set_tests_properties(capture-host-test PROPERTIES TIMEOUT 120)
 # to its speed budgets. CI (shared machines, software rendering) skips them
 # with "ctest -LE desktop"; they run locally, and before every release.
 set_tests_properties(
-  apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test streammedia-test
+  apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test streammedia-test streams-test
   capture-host-test settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
   PROPERTIES LABELS desktop
 )

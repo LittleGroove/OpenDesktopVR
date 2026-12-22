@@ -65,6 +65,7 @@ enum InputKind : uint8_t {
   InputKeyDown = 6,
   InputKeyUp = 7,
   InputReleaseAll = 8,// the receiving side let go (the panel hid, a tracking gap): release everything held
+  InputText = 9,      // a character no key of the layout types: mScan is its UTF-16 unit
 };
 
 // Modifiers held with a key or button. They aren't keys of their own:
