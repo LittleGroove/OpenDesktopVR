@@ -21,16 +21,14 @@ constexpr Render::PixelSize CardSize {1280, 720};
 
 }// namespace
 
-StreamSource::StreamSource(
-  Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe, Render::MarkDirty markDirty)
-  : mGpu(gpu), mGetReceiver(std::move(receiver)), mDescribe(std::move(describe)), mMarkDirty(std::move(markDirty)) {
+StreamSource::StreamSource(Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe,
+  Render::MarkDirty markDirty, bool followAdapter)
+  : mGpu(gpu), mGetReceiver(std::move(receiver)), mDescribe(std::move(describe)), mMarkDirty(std::move(markDirty)),
+    mFollowAdapter(followAdapter) {
   if (mGetReceiver) {
     mReceiver = mGetReceiver();
   }
-  if (mReceiver) {
-    mReceiver->SetAdapter(mGpu.AdapterLuid());
-    mReceiver->SetMarkDirty(mMarkDirty);
-  }
+  Listen();
   if (const auto dwrite = mGpu.DWrite()) {
     dwrite->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 44.0f,
       L"", mFormat.put());
@@ -45,9 +43,26 @@ StreamSource::StreamSource(
 }
 
 StreamSource::~StreamSource() {
-  if (mReceiver) {
-    mReceiver->SetMarkDirty({});
+  StopListening();
+}
+
+void StreamSource::Listen() {
+  if (!mReceiver) {
+    return;
   }
+  if (mFollowAdapter) {
+    mReceiver->SetAdapter(mGpu.AdapterLuid());
+  }
+  if (mMarkDirty) {
+    mListener = mReceiver->AddPictureListener(mMarkDirty);
+  }
+}
+
+void StreamSource::StopListening() {
+  if (mReceiver && mListener != 0) {
+    mReceiver->RemovePictureListener(mListener);
+  }
+  mListener = 0;
 }
 
 void StreamSource::FollowReceiver() {
@@ -55,9 +70,7 @@ void StreamSource::FollowReceiver() {
   if (receiver == mReceiver) {
     return;
   }
-  if (mReceiver) {
-    mReceiver->SetMarkDirty({});
-  }
+  StopListening();
   mReceiver = std::move(receiver);
   // What the old one showed goes; the card until the new one has a picture
   mShared = nullptr;
@@ -67,10 +80,7 @@ void StreamSource::FollowReceiver() {
   mGeneration = 0;
   mPicture = 0;
   mHavePicture = false;
-  if (mReceiver) {
-    mReceiver->SetAdapter(mGpu.AdapterLuid());
-    mReceiver->SetMarkDirty(mMarkDirty);
-  }
+  Listen();
   if (mMarkDirty) {
     mMarkDirty();
   }

@@ -102,7 +102,7 @@ StreamReceiver::~StreamReceiver() {
   }
   mPlayer.Close();
   std::scoped_lock lock(mShownMutex);
-  mMarkDirty = nullptr;
+  mPictureListeners.clear();
   for (const auto handle: mHandles) {
     CloseHandle(handle);
   }
@@ -694,6 +694,7 @@ void StreamReceiver::PresentThread() {
   // 7.5 ms late on average (2026-12-21); a high-resolution timer doesn't
   // change the whole PC's timer resolution as timeBeginPeriod would
   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  std::vector<std::function<void()>> listeners;// reused: told of each picture outside the lock
   const auto step = [timer] {
     if (timer) {
       LARGE_INTEGER due {};
@@ -770,15 +771,19 @@ void StreamReceiver::PresentThread() {
       }
     }
     mSlotFreed.notify_all();
-    std::function<void()> markDirty;
     if (presented) {
       ++mPresented;
-      std::scoped_lock lock(mShownMutex);
-      ++mLatest.mPicture;
-      markDirty = mMarkDirty;
-    }
-    if (markDirty) {
-      markDirty();
+      listeners.clear();
+      {
+        std::scoped_lock lock(mShownMutex);
+        ++mLatest.mPicture;
+        for (const auto& [token, listener]: mPictureListeners) {
+          listeners.push_back(listener);
+        }
+      }
+      for (const auto& listener: listeners) {
+        ThreadUtil::CatchAll("a stream picture listener", [&] { listener(); });
+      }
     }
   }
   if (timer) {
@@ -791,9 +796,21 @@ StreamReceiver::Shown StreamReceiver::Latest() const {
   return mLatest;
 }
 
-void StreamReceiver::SetMarkDirty(std::function<void()> markDirty) {
+uint64_t StreamReceiver::AddPictureListener(std::function<void()> listener) {
   std::scoped_lock lock(mShownMutex);
-  mMarkDirty = std::move(markDirty);
+  const auto token = mNextListener++;
+  mPictureListeners.emplace_back(token, std::move(listener));
+  return token;
+}
+
+void StreamReceiver::RemovePictureListener(uint64_t token) {
+  std::scoped_lock lock(mShownMutex);
+  std::erase_if(mPictureListeners, [token](const auto& entry) { return entry.first == token; });
+}
+
+std::optional<LUID> StreamReceiver::Adapter() const {
+  std::scoped_lock lock(mAdapterMutex);
+  return mAdapter;
 }
 
 void StreamReceiver::SetAdapter(LUID adapter) {

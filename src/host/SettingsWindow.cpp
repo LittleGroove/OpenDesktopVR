@@ -1071,6 +1071,20 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
   ImGui::Spacing();
   if (!isStream || receiving) {
     PanelPreview(panel);// a sending panel has nothing in VR here
+    if (receiving && mOpenStreamWindow) {
+      // Decided 2026-12-22: the stream in a desktop window, to watch and use
+      // it without the headset (the preview, or its placeholder, is the last item)
+      if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Double-click to watch it in a window");
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+          Log::Info("Settings window: opening the stream window of '{}'", Utf8(panel.mName));
+          mOpenStreamWindow(panel.mID);
+        }
+      }
+      if (Streams::StreamService::IsLinked(panel)) {
+        ImGui::TextDisabled("Double-click the picture to watch it in a window here, with its sound and your mouse and keyboard.");
+      }
+    }
     ImGui::Spacing();
   }
   ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.62f);

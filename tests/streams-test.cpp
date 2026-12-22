@@ -18,9 +18,11 @@
 #include <OpenDesktopVR/Log.hpp>
 #include <OpenDesktopVR/StreamCrypto.hpp>
 #include <OpenDesktopVR/StreamService.hpp>
+#include <OpenDesktopVR/StreamWindow.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -95,6 +97,23 @@ int main() {
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   Log::Start({.mFile = std::filesystem::path(exe).replace_extension(L".log"), .mDebuggerOutput = false});
   const auto port = static_cast<uint16_t>(52000 + GetCurrentProcessId() % 3000);
+
+  Scenario("A stream window: the picture fitted with bars, and points on it (decided 2026-12-22)", [] {
+    const auto wide = FitPicture(1000, 1000, 1920, 1080);
+    Check(wide.mLeft == 0 && wide.mWidth == 1000 && wide.mHeight == 563 && wide.mTop == 218,
+      std::format("16:9 in a square: full width, bars above and below ({} {} {} {})", wide.mLeft, wide.mTop, wide.mWidth, wide.mHeight));
+    const auto tall = FitPicture(1600, 900, 600, 900);
+    Check(tall.mTop == 0 && tall.mHeight == 900 && tall.mWidth == 600 && tall.mLeft == 500, "a tall picture: bars at the sides");
+    const auto middle = PicturePoint(wide, 499, 499);
+    Check(middle && std::abs(middle->first - 0.5f) < 0.002f && std::abs(middle->second - 0.5f) < 0.002f, "the middle is the middle");
+    const auto corner = PicturePoint(wide, 0, 218);
+    Check(corner && corner->first < 0.001f && corner->second < 0.001f, "the picture's first pixel is its top left");
+    Check(!PicturePoint(wide, 500, 100) && !PicturePoint(tall, 100, 450), "on the bars: no point");
+    const auto [u, v] = PicturePointClamped(wide, 1200, -40);
+    Check(u == 1.0f && v == 0.0f, "a drag past the edge stays on the picture's edge");
+    Check(!PicturePoint(FitPicture(0, 0, 1920, 1080), 0, 0) && !PicturePoint(FitPicture(800, 600, 0, 0), 10, 10),
+      "a minimized window, or no picture: no point");
+  });
 
   Computer receiving;
   receiving.mService = std::make_unique<StreamService>(OptionsFor(root / "receiving-key.bin", port));

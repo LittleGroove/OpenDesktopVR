@@ -30,8 +30,11 @@ class StreamSource final : public Render::ContentSource {
   // each second (the panel may reach the renderer before the service makes
   // it, and a new link makes a new one). `describe`: the panel's state for
   // the card (any thread).
+  // `followAdapter`: the renderer's source tells the receiver its graphics
+  // card (decoding moves there); a stream window's follows the receiver's
   using ReceiverGetter = std::function<std::shared_ptr<StreamReceiver>()>;
-  StreamSource(Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe, Render::MarkDirty markDirty);
+  StreamSource(Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe, Render::MarkDirty markDirty,
+    bool followAdapter = true);
   ~StreamSource() override;
 
   Render::PixelSize Size() const override;
@@ -47,10 +50,14 @@ class StreamSource final : public Render::ContentSource {
   void DrawCard(ID2D1DeviceContext2* context, Render::PixelSize size, const std::wstring& text);
   // Takes the service's receiver for the panel if it's another one
   void FollowReceiver();
+  void Listen();
+  void StopListening();
 
   Render::GpuDevice& mGpu;
   ReceiverGetter mGetReceiver;
   std::shared_ptr<StreamReceiver> mReceiver;
+  bool mFollowAdapter {true};
+  uint64_t mListener {0};
   std::function<std::wstring()> mDescribe;
   Render::MarkDirty mMarkDirty;
   Render::Crop mCrop;

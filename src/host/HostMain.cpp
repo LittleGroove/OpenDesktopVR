@@ -45,6 +45,8 @@
 //                    started, as "Save debug info" would (M6c)
 // --select-panel <id>  open the settings window on this panel (after a
 //                    restart into or out of lite mode, ADR-053)
+// --test-stream-window <id>  test instances: open this receiving panel's
+//                    stream window, as a double-click on its preview would
 // --allow-streams <port>, --remove-streams-rule
 //                    run as administrator by the host itself (or the
 //                    uninstaller): add or remove the firewall rule streams
@@ -85,6 +87,7 @@
 #include <OpenDesktopVR/StreamKeys.hpp>
 #include <OpenDesktopVR/StreamService.hpp>
 #include <OpenDesktopVR/StreamSource.hpp>
+#include <OpenDesktopVR/StreamWindow.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 #include <OpenDesktopVR/SystemInfo.hpp>
 #include <OpenDesktopVR/TestPatternSource.hpp>
@@ -148,6 +151,7 @@ struct Options {
   std::wstring mScreenshot;
   bool mScreenshotPicker {false};
   uint64_t mSelectPanel {0};
+  uint64_t mTestStreamWindow {0};
 };
 
 Options ParseOptions() {
@@ -211,6 +215,8 @@ Options ParseOptions() {
       options.mTestRecenterAfterSeconds = std::clamp(std::wcstod(argv[++i], nullptr), 0.0, 600.0);
     } else if (arg == L"--settings-delay" && i + 1 < argc) {
       options.mSettingsDelayMs = std::clamp(_wtoi(argv[++i]), 0, 10'000);
+    } else if (arg == L"--test-stream-window" && i + 1 < argc) {
+      options.mTestStreamWindow = _wcstoui64(argv[++i], nullptr, 10);
     } else if (arg == L"--select-panel" && i + 1 < argc) {
       options.mSelectPanel = _wcstoui64(argv[++i], nullptr, 10);
       options.mOpenSettings = true;
@@ -613,6 +619,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         keyboard.PressedStream(panel, x, y, width, height);
       }};
     keyboard.SetStreamKeys([&streams](uint64_t panel, const VirtualKeyStroke& stroke) { streams.Key(panel, stroke); });
+    // A receiving panel's stream in a desktop window (decided 2026-12-22):
+    // opened from its preview in the settings window
+    Streams::StreamWindows streamWindows {streams, {.mInstance = instance, .mAllowWarp = options.mAllowWarp}};
     Host::PointerRouter pointerRouter {injectingSink, quickMenuHands, Host::QuickMenuPanelID, &documentHands, &streamHands};
     Host::HandService hands {
       renderer.Tracking(), [&renderer] { return renderer.TouchablePanels(); }, &pointerRouter, {}, &keyboard};
@@ -735,14 +744,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     };
     const auto followPanels = [&] {
       streams.SetPanels(panels.Panels());
-      for (const auto& panel: panels.Panels()) {
-        if (Host::IsReceivingStream(panel)) {
-          streams.SetShown(panel.mID, !panels.IsHidden(panel.mID));
-        }
-      }
+      // The sound shows while the panel shows in VR or its window is open
+      streamWindows.Follow(panels.Panels(), [&panels](uint64_t id) { return panels.IsHidden(id); });
       followLite();
     };
     followPanels();
+    settings.SetStreamWindowOpener([&panels, &streamWindows](uint64_t id) {
+      if (const auto panel = panels.Find(id)) {
+        streamWindows.Open(*panel);
+      }
+    });
+    if (options.mTestStreamWindow != 0 && options.mTestInstance) {
+      if (const auto panel = panels.Find(options.mTestStreamWindow)) {
+        Log::Info("Test: opening the stream window of '{}', as a double-click on its preview would", StringUtil::Narrow(panel->mName));
+        streamWindows.Open(*panel);
+      }
+    }
     const auto streamPanels = panels.Changed().Subscribe(followPanels);
     settings.SetOnClosed(followLite);
     tray.SetOnStreams([&panels, &streams, &settings] {

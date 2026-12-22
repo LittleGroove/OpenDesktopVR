@@ -10,7 +10,9 @@
 // - the sending copy finds the receiving one and connects by itself, sends
 //   a click-target window's picture, and the receiving copy decodes it;
 // - the link's news reaches the sending copy's settings through its UI
-//   thread: the receiving panel's name, and the address that answered.
+//   thread: the receiving panel's name, and the address that answered;
+// - the receiving copy's stream window (decided 2026-12-22) shows the
+//   stream, and a click in it lands on the sending side's real window.
 // The service-level details (pairing, unlinking, sync numbers) are
 // streams-test's; this is the host's wiring.
 //
@@ -20,6 +22,7 @@
 
 #include <OpenDesktopVR/FileUtil.hpp>
 #include <OpenDesktopVR/JsonUtil.hpp>
+#include <OpenDesktopVR/ProcessUtil.hpp>
 #include <OpenDesktopVR/StreamCrypto.hpp>
 #include <OpenDesktopVR/StreamKeys.hpp>
 #include <OpenDesktopVR/StreamLink.hpp>
@@ -28,12 +31,15 @@
 #include <Windows.h>
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace OpenDesktopVR;
 using namespace OpenDesktopVR::Testing;
@@ -107,7 +113,7 @@ struct Host {
     SetEnvironmentVariableW(L"OPENDESKTOPVR_DATA_FOLDER", data.c_str());
     SetEnvironmentVariableW(L"OPENDESKTOPVR_INSTANCE", instance.c_str());
     SetEnvironmentVariableW(L"OPENDESKTOPVR_STREAMS_PORT", std::to_wstring(port).c_str());
-    std::wstring command = std::format(L"\"{}\" --no-register --exit-after 40{}", exe.wstring(), extra);
+    std::wstring command = std::format(L"\"{}\" --no-register --exit-after 60{}", exe.wstring(), extra);
     STARTUPINFOW startup {sizeof(startup)};
     return CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &mInfo) != FALSE;
   }
@@ -138,11 +144,83 @@ void WriteSettings(const fs::path& data, const JsonUtil::Json& panel) {
 void PrintStreamLines(const char* who, const fs::path& data) {
   std::printf("  %s:\n", who);
   const auto log = HostLog(data);
-  for (const char* topic: {"Streams:", "Lite mode"}) {
+  for (const char* topic: {"Streams:", "Lite mode", "Stream window:"}) {
     for (auto at = log.find(topic); at != std::string::npos; at = log.find(topic, at + 1)) {
       std::printf("    %s\n", log.substr(at, log.find('\n', at) - at).c_str());
     }
   }
+}
+
+// A top-level window of a process, by its class or its title
+HWND WindowOfProcess(DWORD process, const wchar_t* className, const wchar_t* title) {
+  struct Search {
+    DWORD mProcess;
+    const wchar_t* mClass;
+    const wchar_t* mTitle;
+    HWND mFound;
+  } search {process, className, title, nullptr};
+  EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+    auto& search = *reinterpret_cast<Search*>(parameter);
+    DWORD owner = 0;
+    GetWindowThreadProcessId(window, &owner);
+    wchar_t text[128] {};
+    if (owner != search.mProcess || !IsWindowVisible(window)) {
+      return TRUE;
+    }
+    if (search.mClass) {
+      GetClassNameW(window, text, static_cast<int>(std::size(text)));
+      if (std::wstring_view {text} != search.mClass) {
+        return TRUE;
+      }
+    }
+    if (search.mTitle) {
+      GetWindowTextW(window, text, static_cast<int>(std::size(text)));
+      if (std::wstring_view {text} != search.mTitle) {
+        return TRUE;
+      }
+    }
+    search.mFound = window;
+    return FALSE;
+  }, reinterpret_cast<LPARAM>(&search));
+  return search.mFound;
+}
+
+// A window's inside as Windows composes it (PW_RENDERFULLCONTENT: flip-model
+// swap chains too), top-down BGRA; saved as a .bmp too when `save` is set
+std::vector<uint8_t> CaptureClient(HWND window, int& width, int& height, const fs::path& save) {
+  RECT client {};
+  GetClientRect(window, &client);
+  width = client.right;
+  height = client.bottom;
+  std::vector<uint8_t> pixels;
+  if (width <= 0 || height <= 0) {
+    return pixels;
+  }
+  const HDC screen = GetDC(nullptr);
+  const HDC memory = CreateCompatibleDC(screen);
+  BITMAPINFO info {};
+  info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+  void* bits = nullptr;
+  const HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  const auto old = SelectObject(memory, bitmap);
+  if (PrintWindow(window, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
+    pixels.assign(static_cast<uint8_t*>(bits), static_cast<uint8_t*>(bits) + static_cast<std::size_t>(width) * height * 4);
+  }
+  SelectObject(memory, old);
+  DeleteObject(bitmap);
+  DeleteDC(memory);
+  ReleaseDC(nullptr, screen);
+  if (!save.empty() && !pixels.empty()) {
+    BITMAPFILEHEADER file {};
+    file.bfType = 0x4D42;
+    file.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    file.bfSize = static_cast<DWORD>(file.bfOffBits + pixels.size());
+    std::ofstream out {save, std::ios::binary};
+    out.write(reinterpret_cast<const char*>(&file), sizeof(file));
+    out.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+    out.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+  }
+  return pixels;
 }
 
 }// namespace
@@ -184,7 +262,8 @@ int main(int argc, char** argv) {
   Host receiving;
   Host sending;
   const auto id = GetCurrentProcessId();
-  if (!Check(receiving.Start(exe, desk, std::format(L"streams-desk-{}", id), port, L" --warp"), "the receiving copy started")
+  if (!Check(receiving.Start(exe, desk, std::format(L"streams-desk-{}", id), port, L" --warp --test-stream-window 241"),
+        "the receiving copy started")
       || !Check(sending.Start(exe, laptop, std::format(L"streams-laptop-{}", id), port, L""), "the sending copy started")) {
     return Finish();
   }
@@ -213,7 +292,72 @@ int main(int argc, char** argv) {
     Check(named, "saved: the receiving panel's name and the address that answered (" + (stream ? stream->dump() : std::string {"nothing"}) + ")");
   });
 
-  Check(sending.Exited(45'000), "the sending copy exited by itself");
+  Scenario("The stream in a window on the desktop: shown, and a click in it reaches the sending side's window", [&] {
+    Check(WaitFor(5s, [&] { return Logged(desk, "Stream window: 'Shows' opened"); }), "the receiving copy opened the stream window");
+    Check(WaitFor(15s, [&] { return Logged(desk, "Stream window: 'Shows' shows the stream ("); }), "it shows the stream");
+    const HWND window = WindowOfProcess(receiving.mInfo.dwProcessId, L"OpenDesktopVR.StreamWindow", nullptr);
+    const HWND clickTarget = WindowOfProcess(target.mInfo.dwProcessId, nullptr, L"Click Target (animated)");
+    if (!Check(window && clickTarget, "the stream window and the sending side's window are found")) {
+      return;
+    }
+    wchar_t title[128] {};
+    GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+    Check(std::wstring_view {title} == L"Shows - Open Desktop VR", "titled with the panel's name");
+    // Side by side, so the click on the sending side's window isn't covered
+    // (its injection clicks only where that window is on top)
+    MONITORINFO monitor {sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromWindow(clickTarget, MONITOR_DEFAULTTOPRIMARY), &monitor);
+    const auto& work = monitor.rcWork;
+    RECT targetRect {};
+    GetWindowRect(clickTarget, &targetRect);
+    const int targetWidth = targetRect.right - targetRect.left;
+    if (work.right - work.left < targetWidth + 500) {
+      std::printf("  (the screen is too narrow to put them side by side: the click isn't checked)\n");
+      return;
+    }
+    SetWindowPos(clickTarget, HWND_TOPMOST, work.left, work.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(window, nullptr, work.left + targetWidth + 20, work.top, 480, 360, SWP_NOZORDER | SWP_NOACTIVATE);
+    std::this_thread::sleep_for(1500ms);// redrawn at its new size
+    // The picture really drawn: its middle isn't the black of the bars
+    // (STREAMS_HOST_TEST_SHOT=<file.bmp> keeps what was captured, to look at)
+    int width = 0;
+    int height = 0;
+    const auto shot = CaptureClient(window, width, height,
+      StringUtil::Widen(ProcessUtil::GetEnvironment("STREAMS_HOST_TEST_SHOT").value_or("")));
+    if (Check(!shot.empty(), std::format("the window's inside captured ({}x{})", width, height))) {
+      const auto* middle = &shot[(static_cast<std::size_t>(height / 2) * width + width / 2) * 4];
+      const int brightness = middle[0] + middle[1] + middle[2];
+      Check(brightness > 60, std::format("the stream is drawn in it: its middle isn't black (B {} G {} R {})", middle[0], middle[1], middle[2]));
+    }
+    const auto before = FileUtil::ReadAll(fs::path {temp.Path()} / L"target.log").value_or("");
+    RECT client {};
+    GetClientRect(window, &client);
+    const LPARAM middle = MAKELPARAM(client.right / 2, client.bottom / 2);
+    PostMessageW(window, WM_MOUSEMOVE, 0, middle);
+    PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, middle);
+    PostMessageW(window, WM_LBUTTONUP, 0, middle);
+    std::string added;
+    const bool clicked = WaitFor(10s, [&] {
+      const auto now = FileUtil::ReadAll(fs::path {temp.Path()} / L"target.log").value_or("");
+      added = now.size() > before.size() ? now.substr(before.size()) : std::string {};
+      return added.find("DOWN") != std::string::npos && added.find("UP") != std::string::npos;
+    });
+    int x = -1;
+    int y = -1;
+    if (const auto down = added.find("DOWN "); down != std::string::npos) {
+      sscanf_s(added.c_str() + down, "DOWN %d %d", &x, &y);
+    }
+    RECT inside {};
+    GetClientRect(clickTarget, &inside);
+    Check(clicked && std::abs(x - inside.right / 2) <= 6 && std::abs(y - inside.bottom / 2) <= 6,
+      std::format("the click landed in the middle of the sending side's window ({}, {}; its middle {}, {})", x, y, inside.right / 2,
+        inside.bottom / 2));
+    SetWindowPos(clickTarget, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    Check(WaitFor(5s, [&] { return Logged(desk, "Stream window: 'Shows' closed"); }), "closed, on its own thread");
+  });
+
+  Check(sending.Exited(65'000), "the sending copy exited by itself");
   Check(receiving.Exited(15'000), "the receiving copy exited by itself");
   PrintStreamLines("The sending copy's log", laptop);
   PrintStreamLines("The receiving copy's log", desk);

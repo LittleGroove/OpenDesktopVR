@@ -13,6 +13,7 @@ odvr_module(
   StreamReceiver.cpp
   StreamSource.cpp
   StreamHands.cpp
+  StreamWindow.cpp
   DEPS
   odvr::streamlink
   odvr::streammedia

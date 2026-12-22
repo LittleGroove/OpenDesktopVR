@@ -137,6 +137,11 @@ class SettingsWindow {
   void SetLite(bool lite) noexcept {
     mLite = lite;
   }
+  // A receiving stream panel's preview was double-clicked: its stream in a
+  // desktop window of its own
+  void SetStreamWindowOpener(std::function<void(uint64_t panel)> open) {
+    mOpenStreamWindow = std::move(open);
+  }
   // After the window closed (the host may switch into lite mode then)
   void SetOnClosed(std::function<void()> closed) {
     mOnClosed = std::move(closed);
@@ -252,6 +257,7 @@ class SettingsWindow {
   Streams::StreamService* mStreams {nullptr};
   bool mLite {false};
   std::function<void()> mOnClosed;
+  std::function<void(uint64_t panel)> mOpenStreamWindow;
   std::array<char, 16> mPairCode {};
   uint64_t mPairCodeFor {0};
   std::array<char, 128> mStreamAddress {};

@@ -118,12 +118,18 @@ class StreamReceiver {
     uint32_t mHeight {0};
   };
   Shown Latest() const;
-  // The source's "new content" callback (empty when the source goes)
-  void SetMarkDirty(std::function<void()> markDirty);
+  // Told of each new picture, on the presenter thread (it mustn't wait):
+  // the renderer's source, and a stream window. The token removes it; a call
+  // already under way may still finish after RemovePictureListener returns.
+  uint64_t AddPictureListener(std::function<void()> listener);
+  void RemovePictureListener(uint64_t token);
   // The renderer's graphics card (its source says, and says again when the
   // renderer moves to the game's card): decoding moves there with the next
   // picture, so the shared texture opens on the renderer's device
   void SetAdapter(LUID adapter);
+  // The card set by SetAdapter (nullopt before the renderer's source said),
+  // for a stream window's device: the shared texture opens only there
+  std::optional<LUID> Adapter() const;
 
   // What the panel's page and its waiting card say
   std::wstring Describe() const;
@@ -205,7 +211,8 @@ class StreamReceiver {
   // Every shared handle made, closed only when the receiver goes: the
   // renderer may be opening an older one as a newer one is made
   std::vector<HANDLE> mHandles;
-  std::function<void()> mMarkDirty;
+  std::vector<std::pair<uint64_t, std::function<void()>>> mPictureListeners;
+  uint64_t mNextListener {1};
 
   // The session
   mutable std::mutex mSessionMutex;
