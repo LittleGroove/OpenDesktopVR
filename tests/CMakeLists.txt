@@ -19,6 +19,11 @@ odvr_test(core-util-test SOURCES core-util-test.cpp DEPS odvr::core)
 # Crash reports (M6c, TH-10): child processes crash on purpose
 odvr_test(crash-test SOURCES crash-test.cpp DEPS odvr::core)
 odvr_test(settings-test SOURCES settings-test.cpp DEPS odvr::settings)
+# Streams' link (ADR-053): test vectors, pairing, sessions, discovery, the key
+odvr_test(streamlink-test SOURCES streamlink-test.cpp DEPS odvr::streamlink)
+# Streams' media (ADR-053): the encoder and decoder, the audio player's clock, the
+# capture's silence, input in log-only mode. Needs a GPU encoder and a sound output.
+odvr_test(streammedia-test SOURCES streammedia-test.cpp DEPS odvr::streammedia)
 
 # Layer logic, OpenXR helpers and registration (M1)
 odvr_test(layer-logic-test SOURCES layer-logic-test.cpp DEPS odvr::layerlogic odvr::xrutil)
@@ -295,7 +300,7 @@ set_tests_properties(capture-host-test PROPERTIES TIMEOUT 120)
 # to its speed budgets. CI (shared machines, software rendering) skips them
 # with "ctest -LE desktop"; they run locally, and before every release.
 set_tests_properties(
-  apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test
+  apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test streammedia-test
   capture-host-test settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
   PROPERTIES LABELS desktop
 )

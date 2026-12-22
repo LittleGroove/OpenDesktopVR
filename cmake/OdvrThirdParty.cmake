@@ -13,6 +13,8 @@
 #   odvr::cppwinrt        C++/WinRT headers from the Windows SDK (MIT)
 #   odvr::imgui           Dear ImGui with its Win32 and Direct3D 11 backends (MIT;
 #                         ADR-020: the desktop settings window and in-VR menus)
+#   odvr::monocypher      Monocypher (BSD-2-Clause; ADR-053: streams' pairing and
+#                         encryption)
 # and the variable ODVR_FXC (the Windows SDK's shader compiler).
 
 include(FetchContent)
@@ -41,7 +43,13 @@ FetchContent_Declare(
   URL_HASH "SHA256=2aa2d169c569368439e5d5667e0796d09ca5cc6432965ce082e516937d7db254"
   SOURCE_SUBDIR "no-cmake"
 )
-FetchContent_MakeAvailable(directxtk openxr_sdk nlohmann_json imgui)
+FetchContent_Declare(
+  monocypher
+  URL "https://monocypher.org/download/monocypher-4.0.2.tar.gz"
+  URL_HASH "SHA256=38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c"
+  SOURCE_SUBDIR "no-cmake"
+)
+FetchContent_MakeAvailable(directxtk openxr_sdk nlohmann_json imgui monocypher)
 
 # DirectXTK: SimpleMath only
 add_library(odvr_simplemath STATIC "${directxtk_SOURCE_DIR}/Src/SimpleMath.cpp")
@@ -110,3 +118,11 @@ target_compile_definitions(odvr_imgui PUBLIC IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
 target_compile_definitions(odvr_imgui PUBLIC IMGUI_DISABLE_DEBUG_TOOLS)
 target_link_libraries(odvr_imgui PUBLIC d3d11 d3dcompiler dxgi dwmapi)
 set_target_properties(odvr_imgui PROPERTIES FOLDER "third-party")
+
+# Monocypher: the library only (no Ed25519 option), in C (the one C file
+# in the build); its own warnings are its own business
+enable_language(C)
+add_library(odvr_monocypher STATIC "${monocypher_SOURCE_DIR}/src/monocypher.c")
+add_library(odvr::monocypher ALIAS odvr_monocypher)
+target_include_directories(odvr_monocypher SYSTEM PUBLIC "${monocypher_SOURCE_DIR}/src")
+set_target_properties(odvr_monocypher PROPERTIES FOLDER "third-party")
