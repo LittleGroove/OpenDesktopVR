@@ -135,6 +135,7 @@ class StreamService {
   struct PairJob;
   void StartListening();
   void StartFirewallWork(bool ask);
+  void Retire(std::vector<std::unique_ptr<StreamSender>> senders);
   void StopListening();
   void Listen();
   void Queue(uint64_t panel, std::function<void(PanelDefinition&)> apply);
@@ -163,6 +164,14 @@ class StreamService {
   std::thread mListenThread;
   std::atomic<bool> mListenStop {false};
   std::atomic<int> mHandshakes {0};
+
+  // Senders being let go of, off the UI thread
+  struct Retiring {
+    std::thread mThread;
+    std::shared_ptr<std::atomic<bool>> mDone;
+  };
+  std::mutex mRetireMutex;
+  std::vector<Retiring> mRetiring;
 
   mutable std::mutex mFirewallMutex;
   Firewall mFirewall {Firewall::Unknown};

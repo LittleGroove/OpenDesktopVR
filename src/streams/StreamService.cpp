@@ -68,7 +68,37 @@ StreamService::StreamService(Options options) : mOptions(std::move(options)), mC
   }
 }
 
+// A sender may be waiting on a connection (up to 5 s) or a search: it's let
+// go of on a thread of its own, never on the UI thread that removed its panel.
+// Its calls back (an unlinked panel, names) find no panel and do nothing.
+void StreamService::Retire(std::vector<std::unique_ptr<StreamSender>> senders) {
+  if (senders.empty()) {
+    return;
+  }
+  std::scoped_lock lock(mRetireMutex);
+  std::erase_if(mRetiring, [](Retiring& retiring) {
+    if (!retiring.mDone->load()) {
+      return false;
+    }
+    retiring.mThread.join();
+    return true;
+  });
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread thread([senders = std::move(senders), done]() mutable {
+    ThreadUtil::CatchAll("letting go of stream senders", [&] { senders.clear(); });
+    done->store(true);
+  });
+  mRetiring.push_back({std::move(thread), std::move(done)});
+}
+
 StreamService::~StreamService() {
+  {
+    std::scoped_lock lock(mRetireMutex);
+    for (auto& retiring: mRetiring) {
+      retiring.mThread.join();
+    }
+    mRetiring.clear();
+  }
   StopListening();
   std::map<uint64_t, std::unique_ptr<StreamSender>> senders;
   std::map<uint64_t, std::shared_ptr<StreamReceiver>> receivers;
@@ -229,7 +259,7 @@ void StreamService::SetPanels(const std::vector<PanelDefinition>& panels) {
       }
     }
   }
-  oldSenders.clear();
+  Retire(std::move(oldSenders));
   for (auto& receiver: oldReceivers) {
     receiver->Shutdown();
   }
