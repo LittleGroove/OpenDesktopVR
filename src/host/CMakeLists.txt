@@ -11,6 +11,7 @@ odvr_executable(
   TrayIcon.cpp
   PanelManager.cpp
   SettingsWindow.cpp
+  SettingsStreams.cpp
   KeybindService.cpp
   Support.cpp
   QuickMenuController.cpp
@@ -30,6 +31,7 @@ odvr_executable(
   odvr::automation
   odvr::install
   odvr::update
+  odvr::streams
   odvr::ui
   odvr::imgui
   odvr::gfx

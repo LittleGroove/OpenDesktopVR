@@ -297,13 +297,20 @@ add_dependencies(capture-host-test OpenDesktopVR click-target)
 add_test(NAME capture-host-test COMMAND capture-host-test $<TARGET_FILE:OpenDesktopVR> $<TARGET_FILE:click-target>)
 set_tests_properties(capture-host-test PROPERTIES TIMEOUT 120)
 
+# Streams in the real host (ADR-053): two copies linked over loopback, one
+# sending (lite mode), one receiving
+odvr_test(streams-host-test NO_CTEST SOURCES streams-host-test.cpp DEPS odvr::streamlink odvr::settings odvr::core)
+add_dependencies(streams-host-test OpenDesktopVR click-target)
+add_test(NAME streams-host-test COMMAND streams-host-test $<TARGET_FILE:OpenDesktopVR> $<TARGET_FILE:click-target>)
+set_tests_properties(streams-host-test PROPERTIES TIMEOUT 120)
+
 # Tests that need a real PC's desktop: they inject input into real windows,
 # need the foreground, open browsers, capture windows, or hold the program
 # to its speed budgets. CI (shared machines, software rendering) skips them
 # with "ctest -LE desktop"; they run locally, and before every release.
 set_tests_properties(
   apphelper-test pointer-inject-test browser-input-test key-inject-test occlusion-test capture-test streammedia-test streams-test
-  capture-host-test settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
+  capture-host-test streams-host-test settings-window-test host-layer-test sim-click sim-click-stage sim-gestures sim-keyboard sim-bench-test-panel
   PROPERTIES LABELS desktop
 )
 

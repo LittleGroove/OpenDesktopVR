@@ -34,7 +34,7 @@ bool TouchPanel::operator==(const TouchPanel& other) const noexcept {
   const auto& a = mGeometry;
   const auto& b = other.mGeometry;
   return mID == other.mID && mTouch == other.mTouch && mScroll == other.mScroll && mKeyboard == other.mKeyboard
-    && mDocument == other.mDocument && mEdgeTaps == other.mEdgeTaps && mFlicks == other.mFlicks
+    && mDocument == other.mDocument && mEdgeTaps == other.mEdgeTaps && mFlicks == other.mFlicks && mStream == other.mStream
     && a.mPosition == b.mPosition
     && a.mOrientation == b.mOrientation && a.mSize == b.mSize && mName == other.mName && mTarget == other.mTarget;
 }

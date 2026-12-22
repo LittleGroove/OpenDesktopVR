@@ -15,6 +15,7 @@
 #include <OpenDesktopVR/StreamProtocol.hpp>
 #include <OpenDesktopVR/StreamReceiver.hpp>
 #include <OpenDesktopVR/StreamSender.hpp>
+#include <OpenDesktopVR/WindowKeyInjection.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -97,10 +98,24 @@ class StreamService {
 
   // Removing a panel: tells the other side, if it's connected
   void Unlink(uint64_t panel);
+  // The panel has a link, and the other side hasn't ended it
+  static bool IsLinked(const PanelDefinition& panel);
 
   // Receiving panels: what they show, and input for the sending side
   std::shared_ptr<StreamReceiver> ReceiverFor(uint64_t panel) const;
   void Input(uint64_t panel, const InputEvent& event);
+  // A key from the virtual keyboard: its scan code with the modifiers, or
+  // its text where no key of the layout types it
+  void Key(uint64_t panel, const VirtualKeyStroke& stroke);
+  // A point on the panel (u, v over what it shows, trims applied) as a
+  // fraction of the other computer's window; nullopt before a picture
+  struct WindowPoint {
+    float mX {0};
+    float mY {0};
+    uint32_t mWidth {0};
+    uint32_t mHeight {0};
+  };
+  std::optional<WindowPoint> PanelPoint(uint64_t panel, float u, float v) const;
 
   // For the panel's card and page
   std::wstring Describe(uint64_t panel) const;
@@ -119,6 +134,7 @@ class StreamService {
  private:
   struct PairJob;
   void StartListening();
+  void StartFirewallWork(bool ask);
   void StopListening();
   void Listen();
   void Queue(uint64_t panel, std::function<void(PanelDefinition&)> apply);
@@ -150,6 +166,7 @@ class StreamService {
 
   mutable std::mutex mFirewallMutex;
   Firewall mFirewall {Firewall::Unknown};
+  bool mFirewallBusy {false};
   std::thread mFirewallThread;
 };
 

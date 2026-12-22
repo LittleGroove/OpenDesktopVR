@@ -9,6 +9,7 @@
 #include <OpenDesktopVR/ProcessUtil.hpp>
 #include <OpenDesktopVR/Product.hpp>
 #include <OpenDesktopVR/SharedAbi.hpp>
+#include <OpenDesktopVR/StreamKeys.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 #include <OpenDesktopVR/SystemInfo.hpp>
 
@@ -168,6 +169,8 @@ Diagnostics::BundleResult SaveBundle(BundleRequest request) {
   Diagnostics::BundleSources sources;
   sources.mDataFolder = Product::DataFolder();
   sources.mRedaction = Diagnostics::Redaction::ForThisUser();
+  // This computer's name too (SM-10); the linked ones' come from the settings
+  sources.mRedaction.mComputerNames.push_back(StringUtil::Narrow(Streams::ComputerName()));
   sources.mTexts = {
     {"system.txt", Diagnostics::DescribeSystem()},
     {"openxr-layers.txt", Diagnostics::DescribeLayers(request.mSelfTest.mLayers)},

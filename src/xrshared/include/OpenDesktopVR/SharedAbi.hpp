@@ -27,7 +27,7 @@ inline constexpr uint32_t Magic = 0x5244444F;// "ODDR" little-endian: Open Deskt
 // 4: the host's wake event; the panel the head points at (gaze focus)
 // 5: hands: the tracking ring (layer to host), the hand state (host to
 //    layer) and the host's tracking event
-inline constexpr uint32_t AbiVersion = 5;
+inline constexpr uint32_t AbiVersion = 6;// 6: TrackingSample::mDisplayQpc (streams, ADR-053)
 inline constexpr uint32_t MaxPanels = 16;
 inline constexpr uint32_t RingSlots = 3;
 inline constexpr uint32_t TrackingSlots = 8;
@@ -183,13 +183,14 @@ struct TrackingSample {
   uint64_t mIndex;   // which sample this slot holds: 1, 2, ...
   int64_t mDisplayTime;// XrTime the joints were located at (nanoseconds)
   int64_t mWrittenAt;  // QueryPerformanceCounter when written: one clock for every process
+  int64_t mDisplayQpc; // mDisplayTime as QPC, 0 if the runtime can't convert (streams, SM-12)
   uint32_t mFlags;     // SampleFlags
   uint32_t mPad0;
   float mHead[7];// the head (VIEW space) in LOCAL: position, orientation
   float mPad1;
   HandSample mHands[2];// left, right
 };
-static_assert(sizeof(TrackingSample) == 72 + 2 * sizeof(HandSample));
+static_assert(sizeof(TrackingSample) == 80 + 2 * sizeof(HandSample));
 
 // Written by the layer that owns the status section, read by the host: the
 // newest sample is mSlots[mWritten % TrackingSlots]. A reader that falls

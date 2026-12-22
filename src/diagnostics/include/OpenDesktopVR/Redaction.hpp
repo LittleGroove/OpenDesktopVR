@@ -11,6 +11,15 @@
 // Only paths: a bare word equal to the user's name is left alone, so
 // ordinary words in logs survive. The privacy notice says what remains
 // (window titles, crash dumps).
+//
+// Streams (ADR-053, SM-10): the computers' names and the home network's
+// addresses never reach a bundle:
+// - streams' "peerName", "peerAddress" and "address" settings lose their
+//   values;
+// - each name in mComputerNames (this computer's, the linked ones') becomes
+//   <computer> wherever it stands as a whole word, in any case;
+// - private IPv4 addresses (10/8, 172.16/12, 192.168/16, 169.254/16 and
+//   100.64/10) become <address>; loopback and public ones stay.
 #pragma once
 
 #include <string>
@@ -22,6 +31,8 @@ namespace OpenDesktopVR::Diagnostics {
 struct Redaction {
   // Replaced first, whole and case-insensitively: (from, to)
   std::vector<std::pair<std::string, std::string>> mFolders;
+  // Whole words, replaced by <computer> (three letters or more)
+  std::vector<std::string> mComputerNames;
 
   // This user's profile folder
   static Redaction ForThisUser();
@@ -30,5 +41,9 @@ struct Redaction {
 };
 
 std::string Redact(std::string_view text, const Redaction& redaction);
+
+// The other computers' names in a settings file (streams' "peerName"), for
+// mComputerNames: the logs name them too
+std::vector<std::string> StreamPeerNames(std::string_view json);
 
 }// namespace OpenDesktopVR::Diagnostics

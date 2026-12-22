@@ -325,8 +325,15 @@ XrFrameEndInfo Session::Compose(const XrFrameEndInfo& game) noexcept {
           head = LocateHead(game.displayTime);
           headLocated = true;
         }
+        int64_t displayQpc = 0;
+        if (mNext.xrConvertTimeToWin32PerformanceCounterKHR) {
+          LARGE_INTEGER counter {};
+          if (XR_SUCCEEDED(mNext.xrConvertTimeToWin32PerformanceCounterKHR(mInstance.mInstance, game.displayTime, &counter))) {
+            displayQpc = counter.QuadPart;
+          }
+        }
         handLayer = mHands->Frame(
-          {game.displayTime, {game.layers, game.layerCount}, {mPanels.data(), hostPanelCount}, head},
+          {game.displayTime, {game.layers, game.layerCount}, {mPanels.data(), hostPanelCount}, head, displayQpc},
           mHostPanels->Link(),
           handCoverage);
         costs.mHandsMs = TimeUtil::ToMilliseconds(TimeUtil::Now() - handsStart);

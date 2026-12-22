@@ -27,20 +27,21 @@ namespace OpenDesktopVR::Host {
 
 class KeybindService {
  public:
-  // On the UI thread
-  KeybindService(HINSTANCE instance, PanelManager& panels);
+  // On the UI thread. `listen` false (lite mode, ADR-053): nothing reads the
+  // keyboard or controllers; the bindings are kept
+  KeybindService(HINSTANCE instance, PanelManager& panels, bool listen = true);
   ~KeybindService();
   KeybindService(const KeybindService&) = delete;
   KeybindService& operator=(const KeybindService&) = delete;
 
   std::shared_ptr<Keybinds::CaptureSession> StartCapture() {
-    return mInput.StartCapture();
+    return mInput ? mInput->StartCapture() : nullptr;
   }
   std::vector<Keybinds::ControllerInfo> Controllers() const {
-    return mInput.Controllers();
+    return mInput ? mInput->Controllers() : std::vector<Keybinds::ControllerInfo> {};
   }
   bool KeyboardReady() const noexcept {
-    return mInput.KeyboardReady();
+    return mInput && mInput->KeyboardReady();
   }
 
   // What a binding is already used for, other than `except` (conflicts)
@@ -73,7 +74,7 @@ class KeybindService {
   // Message-only, on the UI thread: receives fired actions. Read by the
   // input thread, hence atomic.
   std::atomic<HWND> mWindow {nullptr};
-  Keybinds::InputThread mInput;
+  std::unique_ptr<Keybinds::InputThread> mInput;
   Events::Subscription mChanged;
   std::function<bool()> mToggleKeyboard;
   std::function<void()> mRecenter;

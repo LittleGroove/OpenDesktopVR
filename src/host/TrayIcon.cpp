@@ -18,6 +18,7 @@ namespace {
 
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT DocumentsMessage = WM_APP + 2;// PostDocumentsChanged, from a document's thread
+constexpr UINT StreamsMessage = WM_APP + 3;// PostStreamsChanged, from a stream's thread
 constexpr UINT_PTR QuitTimer = 1;
 constexpr UINT_PTR ListingTimer = 2;// polls the worker listing windows for the menu
 constexpr UINT_PTR GameTimer = 3;// the attached game, for per-game profiles (ADR-038)
@@ -114,6 +115,16 @@ void TrayIcon::QuitAfter(double seconds) {
 
 void TrayIcon::SetOnDocuments(std::function<void()> onDocuments) {
   mOnDocuments = std::move(onDocuments);
+}
+
+void TrayIcon::SetOnStreams(std::function<void()> onStreams) {
+  mOnStreams = std::move(onStreams);
+}
+
+void TrayIcon::PostStreamsChanged() noexcept {
+  if (mWindow && !mStreamsPosted.exchange(true)) {
+    PostMessageW(mWindow, StreamsMessage, 0, 0);
+  }
 }
 
 void TrayIcon::PostDocumentsChanged() noexcept {
@@ -231,6 +242,12 @@ LRESULT TrayIcon::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
     return 0;
   }
   switch (message) {
+    case StreamsMessage:
+      mStreamsPosted = false;
+      if (mOnStreams) {
+        mOnStreams();
+      }
+      return 0;
     case DocumentsMessage:
       mPanels.SyncDocumentPages();
       if (mOnDocuments) {

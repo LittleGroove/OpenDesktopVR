@@ -84,6 +84,11 @@ class PanelManager {
   uint64_t AddWindow(const WindowUtil::WindowInfo& window, bool reread = true);
   // A document panel (M8a): a PDF, an image or a folder of them
   uint64_t AddDocument(const std::wstring& path, bool reread = true);
+  // A stream panel (ADR-053): neither sending nor receiving until chosen
+  uint64_t AddStream(bool reread = true);
+  // A change to one panel from elsewhere (a stream's link), saved like an
+  // edit; false if the panel is gone
+  bool UpdatePanel(uint64_t panelID, const std::function<void(PanelDefinition&)>& change);
   void Remove(uint64_t panelID, bool reread = true);
 
   // Settings-window edits: replace the panel with this ID (ST-6: only it)

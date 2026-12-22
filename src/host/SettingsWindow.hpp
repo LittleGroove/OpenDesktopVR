@@ -54,6 +54,10 @@
 struct ImFontAtlas;
 struct ImGuiContext;
 
+namespace OpenDesktopVR::Streams {
+class StreamService;
+}
+
 namespace OpenDesktopVR::Host {
 
 class UpdateService;
@@ -124,6 +128,25 @@ class SettingsWindow {
   // and says what happened
   void SetCommandRunner(std::function<std::string(std::span<const std::wstring>)> run) {
     mRunCommand = std::move(run);
+  }
+  // Stream panels' links and pairing (ADR-053); it outlives this window's use
+  void SetStreams(Streams::StreamService* streams) noexcept {
+    mStreams = streams;
+  }
+  // Lite mode (ADR-053): only sending streams, so the VR-only parts hide
+  void SetLite(bool lite) noexcept {
+    mLite = lite;
+  }
+  // After the window closed (the host may switch into lite mode then)
+  void SetOnClosed(std::function<void()> closed) {
+    mOnClosed = std::move(closed);
+  }
+  // The panel whose page shows (0: none yet)
+  void Select(uint64_t panelID) noexcept {
+    mSelected = panelID;
+  }
+  uint64_t SelectedPanel() const noexcept {
+    return mSelected;
   }
 
  private:
@@ -213,6 +236,27 @@ class SettingsWindow {
   void LoadTextFields(const PanelDefinition& panel);
   void ApplyTextFields(PanelDefinition& panel) const;
   void CommitTextFields();
+
+  // Stream panels (ADR-053; SettingsStreams.cpp)
+  std::string StreamLine(const PanelDefinition& panel) const;
+  // Sending or receiving: false while not chosen yet (nothing else shows)
+  bool StreamRoleSection(PanelDefinition& panel, bool& changed);
+  void StreamLinkSection(const PanelDefinition& panel);
+  void StreamFirewall();
+  void StreamSendingSection(PanelDefinition& panel, bool& changed);
+  void StreamAddressSection(PanelDefinition& panel, bool& changed);
+  void StreamSoundSection(PanelDefinition& panel, bool& changed);
+  void StreamTuningSection(PanelDefinition& panel, bool& changed);
+  // While a pairing code shows: paint again in a second (its time left)
+  void RepaintInASecond();
+  Streams::StreamService* mStreams {nullptr};
+  bool mLite {false};
+  std::function<void()> mOnClosed;
+  std::array<char, 16> mPairCode {};
+  uint64_t mPairCodeFor {0};
+  std::array<char, 128> mStreamAddress {};
+  bool mFirewallChecked {false};// once a window opening
+  std::optional<bool> mAutostartOn;// read once a window opening
 
   HINSTANCE mInstance {nullptr};
   RenderLoop& mRenderer;

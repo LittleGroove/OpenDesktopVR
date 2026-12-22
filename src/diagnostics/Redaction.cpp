@@ -9,7 +9,9 @@
 #include <ShlObj.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <optional>
 
 namespace OpenDesktopVR::Diagnostics {
 
@@ -87,6 +89,142 @@ std::string RedactUserFolders(std::string_view text) {
   return out;
 }
 
+bool IsWordChar(char c) noexcept {
+  return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || static_cast<unsigned char>(c) >= 0x80;
+}
+
+// `word` where it stands alone (not inside a longer word), in any case
+std::string ReplaceWord(std::string_view text, std::string_view word, std::string_view to) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    if (MatchesAt(text, i, word) && (i == 0 || !IsWordChar(text[i - 1]))
+        && (i + word.size() == text.size() || !IsWordChar(text[i + word.size()]))) {
+      out += to;
+      i += word.size();
+    } else {
+      out += text[i++];
+    }
+  }
+  return out;
+}
+
+// The string value after `"key"` and a colon; its bounds in `text`
+struct JsonValue {
+  std::size_t mBegin {0};
+  std::size_t mEnd {0};
+};
+std::optional<JsonValue> JsonStringAfter(std::string_view text, std::size_t keyEnd) {
+  std::size_t i = keyEnd;
+  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) {
+    ++i;
+  }
+  if (i >= text.size() || text[i] != ':') {
+    return std::nullopt;
+  }
+  ++i;
+  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) {
+    ++i;
+  }
+  if (i >= text.size() || text[i] != '"') {
+    return std::nullopt;
+  }
+  const std::size_t begin = ++i;
+  while (i < text.size() && text[i] != '"') {
+    i += text[i] == '\\' ? 2 : 1;
+  }
+  if (i >= text.size()) {
+    return std::nullopt;
+  }
+  return JsonValue {begin, i};
+}
+
+constexpr std::string_view StreamFields[] {"\"peerName\"", "\"peerAddress\"", "\"address\""};
+
+// Streams' names and addresses in settings: their values go
+std::string RedactStreamFields(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    bool replaced = false;
+    for (const auto field: StreamFields) {
+      if (text.compare(i, field.size(), field) != 0) {
+        continue;
+      }
+      if (const auto value = JsonStringAfter(text, i + field.size())) {
+        out.append(text.substr(i, value->mBegin - i));
+        if (value->mEnd > value->mBegin) {
+          out += field == StreamFields[0] ? "<computer>" : "<address>";
+        }
+        i = value->mEnd;
+        replaced = true;
+      }
+      break;
+    }
+    if (!replaced) {
+      out += text[i++];
+    }
+  }
+  return out;
+}
+
+// A dotted IPv4 address at `at` (not part of a longer number or version):
+// its length, and its four parts
+std::optional<std::size_t> Ipv4At(std::string_view text, std::size_t at, std::array<int, 4>& parts) {
+  if (at > 0 && (std::isdigit(static_cast<unsigned char>(text[at - 1])) || text[at - 1] == '.')) {
+    return std::nullopt;
+  }
+  std::size_t i = at;
+  for (int part = 0; part < 4; ++part) {
+    if (part > 0) {
+      if (i >= text.size() || text[i] != '.') {
+        return std::nullopt;
+      }
+      ++i;
+    }
+    const std::size_t start = i;
+    int value = 0;
+    while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i])) && i - start < 3) {
+      value = value * 10 + (text[i] - '0');
+      ++i;
+    }
+    if (i == start || value > 255) {
+      return std::nullopt;
+    }
+    parts[part] = value;
+  }
+  if (i < text.size() && (std::isdigit(static_cast<unsigned char>(text[i]))
+        || (text[i] == '.' && i + 1 < text.size() && std::isdigit(static_cast<unsigned char>(text[i + 1]))))) {
+    return std::nullopt;// a longer number, or a five-part version
+  }
+  return i - at;
+}
+
+bool IsPrivate(const std::array<int, 4>& a) noexcept {
+  return a[0] == 10 || (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 192 && a[1] == 168)
+    || (a[0] == 169 && a[1] == 254) || (a[0] == 100 && a[1] >= 64 && a[1] <= 127);
+}
+
+std::string RedactPrivateAddresses(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t i = 0;
+  while (i < text.size()) {
+    std::array<int, 4> parts {};
+    if (std::isdigit(static_cast<unsigned char>(text[i]))) {
+      if (const auto length = Ipv4At(text, i, parts); length && IsPrivate(parts)) {
+        out += "<address>";
+        i += *length;
+        continue;
+      }
+    }
+    out += text[i++];
+  }
+  return out;
+}
+
 std::string Doubled(std::string_view path) {
   std::string out;
   for (const char c: path) {
@@ -133,7 +271,28 @@ std::string Redact(std::string_view text, const Redaction& redaction) {
   for (const auto& [from, to]: redaction.mFolders) {
     out = ReplaceAll(out, from, to);
   }
+  out = RedactStreamFields(out);
+  for (const auto& name: redaction.mComputerNames) {
+    if (name.size() >= 3) {
+      out = ReplaceWord(out, name, "<computer>");
+    }
+  }
+  out = RedactPrivateAddresses(out);
   return RedactUserFolders(out);
+}
+
+std::vector<std::string> StreamPeerNames(std::string_view json) {
+  std::vector<std::string> names;
+  constexpr std::string_view key = "\"peerName\"";
+  for (std::size_t at = json.find(key); at != std::string_view::npos; at = json.find(key, at + key.size())) {
+    if (const auto value = JsonStringAfter(json, at + key.size()); value && value->mEnd > value->mBegin) {
+      std::string name {json.substr(value->mBegin, value->mEnd - value->mBegin)};
+      if (std::ranges::find(names, name) == names.end()) {
+        names.push_back(std::move(name));
+      }
+    }
+  }
+  return names;
 }
 
 }// namespace OpenDesktopVR::Diagnostics

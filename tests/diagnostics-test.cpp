@@ -186,6 +186,30 @@ int main() {
     Check(Redact("UsersGuide.txt and \\Users", redaction) == "UsersGuide.txt and \\Users", "no path, nothing changed");
   });
 
+  Scenario("Streams: computers' names and home addresses never reach a bundle (SM-10)", [] {
+    auto redaction = Redaction::ForProfile("C:\\Users\\Robin");
+    const std::string settings = R"({"stream": {"role": "sending", "peerName": "Desk PC", "peerAddress": "192.168.1.20:50160",
+      "address": "", "receiverPanelName": "Shows"}})";
+    const auto names = StreamPeerNames(settings);
+    Check(names.size() == 1 && names[0] == "Desk PC", "the settings' peer names are found");
+    const auto settingsOut = Redact(settings, redaction);
+    Check(settingsOut.find("Desk PC") == std::string::npos && settingsOut.find("\"peerName\": \"<computer>\"") != std::string::npos,
+      "a peer's name goes from the settings");
+    Check(settingsOut.find("192.168") == std::string::npos && settingsOut.find("\"address\": \"\"") != std::string::npos,
+      "its address goes; an empty one stays empty");
+    Check(settingsOut.find("Shows") != std::string::npos, "the panel's own name stays");
+    redaction.mComputerNames = {"Desk PC", "laptop-7"};
+    Check(Redact("Streams: 'Desk PC' is streaming; desk pcs stay", redaction) == "Streams: '<computer>' is streaming; desk pcs stay",
+      "a name in a log, as a whole word only");
+    Check(Redact("LAPTOP-7 linked; laptop-77 isn't it", redaction) == "<computer> linked; laptop-77 isn't it", "in any case");
+    Check(Redact("from 192.168.1.20:50160 and 10.0.0.5, 172.20.1.1, 100.100.1.2", redaction)
+        == "from <address>:50160 and <address>, <address>, <address>", "private addresses go");
+    Check(Redact("127.0.0.1 and 8.8.8.8 stay; Windows 10.0.26300.1234; driver 10.0.1.2.3; 1.2.3", redaction)
+        == "127.0.0.1 and 8.8.8.8 stay; Windows 10.0.26300.1234; driver 10.0.1.2.3; 1.2.3", "loopback, public ones and versions stay");
+    redaction.mComputerNames = {"PC"};
+    Check(Redact("a PC here", redaction) == "a PC here", "names under three letters are left alone");
+  });
+
   const fs::path ourManifest = L"C:\\Program Files\\OpenDesktopVR\\OpenDesktopVR-Layer.json";
   const auto healthy = [&] {
     SelfTestInput input;

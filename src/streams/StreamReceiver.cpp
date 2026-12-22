@@ -139,7 +139,16 @@ void StreamReceiver::ApplyVolume() {
 
 // ---- The session -------------------------------------------------------------
 
+void StreamReceiver::Shutdown() {
+  mShutDown = true;
+  Detach();
+}
+
 void StreamReceiver::Attach(std::unique_ptr<SecureChannel> channel, std::wstring peerName) {
+  if (mShutDown) {
+    channel->Shutdown();
+    return;
+  }
   Detach();
   auto session = std::make_shared<Session>();
   session->mChannel = std::move(channel);
@@ -362,12 +371,12 @@ void StreamReceiver::OnControl(Session&, const std::vector<uint8_t>& message) {
         text.mCaret = values;
       }
     }
-    if (mHooks.mText) {
+    if (mHooks.mText && !mShutDown) {
       mHooks.mText(mPanel, text);
     }
   } else if (type == "unlink") {
     Log::Info("Streams: the sending side removed its panel; panel {:016x} is unlinked", mPanel);
-    if (mHooks.mUnlinked) {
+    if (mHooks.mUnlinked && !mShutDown) {
       mHooks.mUnlinked(mPanel);
     }
   }
@@ -427,12 +436,38 @@ void StreamReceiver::OnVideo(std::vector<uint8_t>& message) {
 bool StreamReceiver::EnsureDecoder(uint32_t width, uint32_t height) {
   // The presenter uses the device, the slots and the processor under this
   std::scoped_lock lock(mSlotsMutex);
+  std::optional<LUID> adapter;
+  {
+    std::scoped_lock adapterLock(mAdapterMutex);
+    adapter = mAdapter;
+  }
+  if (!adapter && mHooks.mAdapter) {
+    adapter = mHooks.mAdapter();
+  }
+  if (mDevice && adapter && (adapter->LowPart != mDevice->adapterLuid.LowPart || adapter->HighPart != mDevice->adapterLuid.HighPart)) {
+    // The renderer moved to another card: everything is made anew there (the
+    // next keyframe starts the new decoder; a new shared texture)
+    Log::Info("Streams: the renderer moved to another graphics card; decoding moves with it");
+    mCurrent = nullptr;
+    mProcessor = nullptr;
+    mEnumerator = nullptr;
+    mSharedView = nullptr;
+    mSharedMutex = nullptr;
+    mSharedTexture = nullptr;
+    for (auto& slot: mSlots) {
+      slot = {};
+    }
+    mDecoder.reset();
+    mVideoContext = nullptr;
+    mVideoDevice = nullptr;
+    mDevice.reset();
+  }
   if (mDecoder && width == mDecoderWidth && height == mDecoderHeight) {
     return true;
   }
   try {
     if (!mDevice) {
-      mDevice = CreateVideoDevice(mHooks.mAdapter ? mHooks.mAdapter() : std::nullopt);
+      mDevice = CreateVideoDevice(adapter);
       mVideoDevice = mDevice->device.as<ID3D11VideoDevice>();
       mVideoContext = mDevice->context.as<ID3D11VideoContext1>();
       Log::Info("Streams: decoding on {}", StringUtil::Narrow(mDevice->adapterName));
@@ -759,6 +794,11 @@ StreamReceiver::Shown StreamReceiver::Latest() const {
 void StreamReceiver::SetMarkDirty(std::function<void()> markDirty) {
   std::scoped_lock lock(mShownMutex);
   mMarkDirty = std::move(markDirty);
+}
+
+void StreamReceiver::SetAdapter(LUID adapter) {
+  std::scoped_lock lock(mAdapterMutex);
+  mAdapter = adapter;
 }
 
 std::pair<uint32_t, uint32_t> StreamReceiver::ContentSize() const {

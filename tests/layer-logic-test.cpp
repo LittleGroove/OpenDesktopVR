@@ -179,6 +179,23 @@ int main() {
     Check(plan.mNames.size() == 1 && !plan.mLayerAddsHandTracking, "the retry uses only the game's list");
   });
 
+  Scenario("Extension plans: time conversion only when listed (SM-12)", [] {
+    const char* game[] {"XR_KHR_D3D11_enable"};
+    auto plan = PlanExtensions(game, Support::Unsupported, Support::Supported);
+    Check(plan.mNames.size() == 2 && plan.mLayerAddsTimeConversion && plan.LayerAddsAny(), "listed: added");
+    plan = PlanExtensions(game, Support::Unsupported, Support::Unknown);
+    Check(plan.mNames.size() == 1 && !plan.mLayerAddsTimeConversion, "unknown: not risked");
+    plan = PlanExtensions(game, Support::Unsupported);
+    Check(plan.mNames.size() == 1 && !plan.LayerAddsAny(), "default: not added");
+    const char* gameWithTime[] {"XR_KHR_D3D11_enable", TimeConversionExtension};
+    plan = PlanExtensions(gameWithTime, Support::Unsupported, Support::Supported);
+    Check(
+      plan.mNames.size() == 2 && plan.mGameEnabledTimeConversion && !plan.mLayerAddsTimeConversion,
+      "the game's own request: never added twice");
+    plan = WithoutLayerAdditions(gameWithTime);
+    Check(plan.mGameEnabledTimeConversion && !plan.LayerAddsAny(), "the retry keeps the game's request");
+  });
+
   Scenario("Layer settings: on/off, per-game list, test panel (VR-8)", [] {
     auto config = ParseLayerConfig(R"({"layer": {"disabledGames": ["Sim.EXE", 42, ""], "testPanel": true}})");
     Check(config.mEnabled && config.mTestPanel, "enabled, test panel on");

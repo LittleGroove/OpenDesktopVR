@@ -304,6 +304,15 @@ struct WindowCaptureSource::State : std::enable_shared_from_this<State> {
       } catch (...) {
       }
     }
+    // Its menus and dialogs too, where they're over it (Windows 11 24H2 and
+    // later): a right-click menu shows in the panel, and a touch on it lands
+    // on it (ADR-053; streams' round 3 missed the menu without it)
+    if (HasProperty(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IncludeSecondaryWindows")) {
+      try {
+        session.IncludeSecondaryWindows(true);
+      } catch (...) {
+      }
+    }
     std::weak_ptr<State> weak = weak_from_this();
     mFrameRevoker = pool.FrameArrived(winrt::auto_revoke, [weak](const wgc::Direct3D11CaptureFramePool& sender, auto&&) {
       if (auto self = weak.lock()) {

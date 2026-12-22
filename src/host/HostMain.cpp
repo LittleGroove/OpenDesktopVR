@@ -43,6 +43,12 @@
 //                    Diagnostics tab
 // --save-debug-info <zip>  tests: save the debug bundle there once
 //                    started, as "Save debug info" would (M6c)
+// --select-panel <id>  open the settings window on this panel (after a
+//                    restart into or out of lite mode, ADR-053)
+// --allow-streams <port>, --remove-streams-rule
+//                    run as administrator by the host itself (or the
+//                    uninstaller): add or remove the firewall rule streams
+//                    need (SM-8), then end. Never a host.
 
 #include "AutomationService.hpp"
 #include "KeybindService.hpp"
@@ -74,6 +80,11 @@
 #include <OpenDesktopVR/RenderLoop.hpp>
 #include <OpenDesktopVR/SharedAbi.hpp>
 #include <OpenDesktopVR/SharedMemory.hpp>
+#include <OpenDesktopVR/StreamClock.hpp>
+#include <OpenDesktopVR/StreamHands.hpp>
+#include <OpenDesktopVR/StreamKeys.hpp>
+#include <OpenDesktopVR/StreamService.hpp>
+#include <OpenDesktopVR/StreamSource.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 #include <OpenDesktopVR/SystemInfo.hpp>
 #include <OpenDesktopVR/TestPatternSource.hpp>
@@ -90,7 +101,10 @@
 #include <format>
 #include <mutex>
 #include <thread>
+#include <optional>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 using namespace OpenDesktopVR;
@@ -133,6 +147,7 @@ struct Options {
   double mTestRecenterAfterSeconds {0};
   std::wstring mScreenshot;
   bool mScreenshotPicker {false};
+  uint64_t mSelectPanel {0};
 };
 
 Options ParseOptions() {
@@ -196,6 +211,9 @@ Options ParseOptions() {
       options.mTestRecenterAfterSeconds = std::clamp(std::wcstod(argv[++i], nullptr), 0.0, 600.0);
     } else if (arg == L"--settings-delay" && i + 1 < argc) {
       options.mSettingsDelayMs = std::clamp(_wtoi(argv[++i]), 0, 10'000);
+    } else if (arg == L"--select-panel" && i + 1 < argc) {
+      options.mSelectPanel = _wcstoui64(argv[++i], nullptr, 10);
+      options.mOpenSettings = true;
     } else if ((arg == L"--settings-screenshot" || arg == L"--picker-screenshot") && i + 1 < argc) {
       options.mScreenshotPicker = arg == L"--picker-screenshot";
       options.mScreenshot = argv[++i];
@@ -231,6 +249,95 @@ void RegisterLayer() {
   }
 }
 
+// Streams' firewall rule (SM-8), in a copy of this program Windows ran as
+// administrator; nullopt if the command line isn't that
+std::optional<int> RunFirewallStep(const std::vector<std::wstring>& words) {
+  if (words.size() == 2 && words[0] == L"--allow-streams") {
+    const auto port = _wtoi(words[1].c_str());
+    if (port < 1024 || port > 65535) {
+      return 2;
+    }
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    const auto result = Streams::Firewall::AddRules(ProcessUtil::ExecutablePath(), static_cast<uint16_t>(port));
+    return SUCCEEDED(result) ? 0 : 1;
+  }
+  if (words.size() == 1 && words[0] == L"--remove-streams-rule") {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    return SUCCEEDED(Streams::Firewall::RemoveRules()) ? 0 : 1;
+  }
+  return std::nullopt;
+}
+
+// When a picture made ready now will be seen in the headset (QPC, 100 ns),
+// from the layer's newest frames (SM-12): the first display time at least
+// 8 ms away, for the renderer and the layer to pass it on. Nullopt with no
+// game running, or one whose runtime can't convert its times.
+std::optional<int64_t> HeadsetSeenAt(Host::TrackingChannel& tracking) {
+  const auto newest = tracking.Written();
+  if (newest < 2) {
+    return std::nullopt;
+  }
+  SharedAbi::TrackingSample last {};
+  SharedAbi::TrackingSample before {};
+  if (!tracking.Read(newest, last) || !tracking.Read(newest - 1, before) || last.mDisplayQpc == 0) {
+    return std::nullopt;
+  }
+  const int64_t frequency = Streams::Clock::QpcFrequency();
+  const int64_t now = Streams::Clock::QpcNow();
+  if (now - last.mWrittenAt > frequency / 4) {
+    return std::nullopt;// no frames for a quarter second: no game showing
+  }
+  int64_t period = last.mDisplayQpc - before.mDisplayQpc;
+  if (period <= 0 || period > frequency / 20) {
+    period = frequency / 90;
+  }
+  int64_t seen = last.mDisplayQpc;
+  const int64_t soonest = now + frequency * 8 / 1000;
+  for (int step = 0; seen < soonest && step < 100; ++step) {
+    seen += period;
+  }
+  return Streams::Clock::QpcTo100ns(seen);
+}
+
+// Calls from streams' threads to objects the UI thread makes later and
+// lets go of first (the tray; the service, for the renderer's sources):
+// each call holds the lock, so once cleared, none is still in progress
+template <typename T>
+class LateBound {
+ public:
+  void Set(T* object) noexcept {
+    std::scoped_lock lock(mMutex);
+    mObject = object;
+  }
+  template <typename F>
+  std::invoke_result_t<F, T&> With(F&& call, std::invoke_result_t<F, T&> otherwise = {}) {
+    std::scoped_lock lock(mMutex);
+    return mObject ? call(*mObject) : otherwise;
+  }
+
+ private:
+  std::mutex mMutex;
+  T* mObject {nullptr};
+};
+
+// After a switch into or out of lite mode (ADR-053): this program again,
+// once this one has gone
+void StartAgain(const Options& options, bool withSettings, uint64_t panel) {
+  std::wstring command = L"\"" + ProcessUtil::ExecutablePath().wstring() + L"\"";
+  if (!options.mRegister && !options.mTestInstance) {
+    command += L" --no-register";
+  }
+  if (withSettings) {
+    command += panel != 0 ? std::format(L" --select-panel {}", panel) : std::wstring {L" --settings"};
+  }
+  STARTUPINFOW startup {sizeof(startup)};
+  PROCESS_INFORMATION process {};
+  if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+  }
+}
+
 }// namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -244,6 +351,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       words.emplace_back(argv[i]);
     }
     LocalFree(argv);
+    if (const auto firewall = RunFirewallStep(words)) {
+      return *firewall;
+    }
     if (Automation::IsCommand(words)) {
       return Host::SendCommand(words);
     }
@@ -305,6 +415,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   }
 
   int exitCode = 0;
+  // A switch into or out of lite mode: with the settings window, on that panel
+  std::optional<std::pair<bool, uint64_t>> restartAfter;
   ThreadUtil::CatchAll("host main", [&] {
     if (options.mRegister) {
       RegisterLayer();
@@ -332,13 +444,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const auto documentStatus = std::make_shared<Documents::StatusBoard>();
     // Documents' zoom and pan, from the hands to their sources (ADR-050)
     const auto zoomBoard = std::make_shared<Documents::ZoomBoard>();
+    // Streams (ADR-053): made after the renderer, which asks it for a
+    // receiving panel's pictures through this
+    LateBound<Streams::StreamService> streamsForRenderer;
     // What each kind of panel shows
     const bool staticPanels = options.mStaticPanels;
     const bool resizingPanels = options.mResizingPanels;
     Host::RenderLoop renderer {loopOptions,
-      [staticPanels, resizingPanels, &appHelper, keyboardModel, quickMenuModel, documentStatus, zoomBoard](
-        const Host::PanelDefinition& definition, Render::GpuDevice& gpu,
+      [staticPanels, resizingPanels, &appHelper, keyboardModel, quickMenuModel, documentStatus, zoomBoard,
+        &streamsForRenderer](const Host::PanelDefinition& definition, Render::GpuDevice& gpu,
         Render::MarkDirty markDirty) -> std::unique_ptr<Render::ContentSource> {
+        if (definition.mKind == Host::PanelKind::Stream) {
+          const auto id = definition.mID;
+          return std::make_unique<Streams::StreamSource>(gpu,
+            [&streamsForRenderer, id] {
+              return streamsForRenderer.With([id](Streams::StreamService& streams) { return streams.ReceiverFor(id); });
+            },
+            [&streamsForRenderer, id] {
+              return streamsForRenderer.With([id](Streams::StreamService& streams) { return streams.Describe(id); });
+            },
+            std::move(markDirty));
+        }
         if (definition.mKind == Host::PanelKind::Keyboard) {
           return std::make_unique<VirtualKeyboard::KeyboardSource>(gpu, keyboardModel, std::move(markDirty));
         }
@@ -423,7 +549,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       menu.mButton = false;
       panels.SetQuickMenu(menu);
     }
-    renderer.Start();
+    // Lite mode (ADR-053): a computer that only sends streams runs no VR
+    // panels, hands or keybinds; the panels it has decide, at each start
+    const bool lite = Host::OnlySendingStreams(panels.Panels());
+    if (lite) {
+      Log::Info("Lite mode: this computer only sends streams, so the VR panels, hands and keybinds don't run");
+    } else {
+      renderer.Start();
+    }
 
     // Hands (doc 05): samples from the layer, touches into the captured
     // windows (doc 06), typing on the keyboard (doc 07). Made after the
@@ -438,7 +571,49 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // gestures (ADR-050), the rest to the injector
     Host::QuickMenuHands quickMenuHands {quickMenuModel};
     Host::DocumentHands documentHands {zoomBoard};
-    Host::PointerRouter pointerRouter {injectingSink, quickMenuHands, Host::QuickMenuPanelID, &documentHands};
+    // Streams (ADR-053, doc 16): every stream panel's link. Its threads tell
+    // the UI thread through the tray, made later.
+    LateBound<Host::TrayIcon> trayForStreams;
+    Streams::StreamService::Options streamOptions;
+    if (const auto data = Product::DataFolder(); !data.empty() && (!options.mTestInstance || privateFolder)) {
+      streamOptions.mKeyFile = data / L"streams-key.bin";
+    } else if (options.mTestInstance) {
+      Log::Info("Streams: a test instance without a data folder of its own has no key, so streams are off");
+    }
+    if (const auto port = ProcessUtil::GetEnvironment("OPENDESKTOPVR_STREAMS_PORT"); port && options.mTestInstance) {
+      streamOptions.mPort = static_cast<uint16_t>(std::clamp(std::atoi(port->c_str()), 1024, 65535));
+    }
+    streamOptions.mTestInstance = options.mTestInstance;
+    streamOptions.mProgram = ProcessUtil::ExecutablePath();
+    streamOptions.mNotifyUi = [&trayForStreams] {
+      trayForStreams.With([](Host::TrayIcon& tray) {
+        tray.PostStreamsChanged();
+        return true;
+      });
+    };
+    streamOptions.mSeenAt = [&renderer] { return HeadsetSeenAt(renderer.Tracking()); };
+    streamOptions.mKeepPainting = [&appHelper](uint64_t panel, HWND window) { return appHelper.KeepPainting(panel, window); };
+    streamOptions.mText = [&keyboard, &streamsForRenderer](uint64_t panel, const Streams::RemoteText& text) {
+      const auto size = streamsForRenderer.With([panel](Streams::StreamService& streams) {
+        const auto receiver = streams.ReceiverFor(panel);
+        return receiver ? receiver->ContentSize() : std::pair<uint32_t, uint32_t> {};
+      });
+      keyboard.StreamText(panel, text.mTyping, text.mCaret, size.first, size.second);
+    };
+    Streams::StreamService streams {std::move(streamOptions)};
+    streamsForRenderer.Set(&streams);
+    struct ForgetStreams {
+      LateBound<Streams::StreamService>& mBound;
+      ~ForgetStreams() {
+        mBound.Set(nullptr);
+      }
+    } forgetStreams {streamsForRenderer};
+    Streams::StreamHands streamHands {streams,
+      [&keyboard](const Host::TouchPanel& panel, float x, float y, uint32_t width, uint32_t height) {
+        keyboard.PressedStream(panel, x, y, width, height);
+      }};
+    keyboard.SetStreamKeys([&streams](uint64_t panel, const VirtualKeyStroke& stroke) { streams.Key(panel, stroke); });
+    Host::PointerRouter pointerRouter {injectingSink, quickMenuHands, Host::QuickMenuPanelID, &documentHands, &streamHands};
     Host::HandService hands {
       renderer.Tracking(), [&renderer] { return renderer.TouchablePanels(); }, &pointerRouter, {}, &keyboard};
     const auto applyHands = [&] {
@@ -470,10 +645,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (options.mShowQuickMenu && options.mTestInstance) {
       quickMenu.Open("--show-quick-menu");
     }
-    hands.Start();
+    if (!lite) {
+      hands.Start();
+    }
 
-    // Keybinds: the keyboard and game controllers, on their own thread
-    Host::KeybindService keybinds {instance, panels};
+    // Keybinds: the keyboard and game controllers, on their own thread (not
+    // in lite mode: the keyboard's keys aren't watched at all)
+    Host::KeybindService keybinds {instance, panels, !lite};
     keybinds.SetKeyboardToggle([&keyboard] { return keyboard.Toggle(); });
     keybinds.SetRecenter([&renderer] { renderer.Recenter(); });
     keybinds.SetQuickMenuToggle([&quickMenu] { return quickMenu.Toggle("its keybind"); });
@@ -512,15 +690,67 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // New versions from GitHub (ADR-045): installed by themselves only while
     // no game runs and the settings window is closed
     Host::UpdateService updates {instance, panels, options.mUpdatedFrom, asAdministrator};
-    updates.SetBusy([&panels, &settings]() -> std::string {
+    updates.SetBusy([&panels, &settings, &streams]() -> std::string {
       if (!panels.AttachedGame().empty()) {
         return "a game is running";
+      }
+      if (streams.Streaming()) {
+        return "a stream is being sent";// SM-11
       }
       return settings.IsOpen() ? "the settings window is open" : "";
     });
     updates.SetOnChange([&settings] { settings.Invalidate(); });
     settings.SetUpdates(&updates);
     Host::TrayIcon tray {instance, renderer, panels, settings};
+    trayForStreams.Set(&tray);
+    struct ForgetTray {
+      LateBound<Host::TrayIcon>& mBound;
+      Host::TrayIcon& mTray;
+      ~ForgetTray() {
+        mBound.Set(nullptr);
+        mTray.SetOnStreams({});
+      }
+    } forgetTray {trayForStreams, tray};
+    settings.SetStreams(&streams);
+    settings.SetLite(lite);
+    // Streams follow the panels: links made or lost come back as edits, saved
+    // like any other (ADR-053); a change into or out of lite mode starts the
+    // program again, with the settings window if it was open. Out of it at
+    // once (the VR side is wanted); into it once the window closes.
+    bool restart = false;
+    bool restartWithSettings = false;
+    const auto followLite = [&] {
+      const bool wantLite = Host::OnlySendingStreams(panels.Panels());
+      if (restart || wantLite == lite || (wantLite && settings.IsOpen())) {
+        return;
+      }
+      if (options.mTestInstance) {
+        Log::Info("Lite mode would now be {}; a test instance doesn't start again", wantLite ? "on" : "off");
+        return;
+      }
+      restart = true;
+      restartWithSettings = settings.IsOpen();
+      Log::Info("Lite mode is now {}: starting again", wantLite ? "on" : "off");
+      PostQuitMessage(0);
+    };
+    const auto followPanels = [&] {
+      streams.SetPanels(panels.Panels());
+      for (const auto& panel: panels.Panels()) {
+        if (Host::IsReceivingStream(panel)) {
+          streams.SetShown(panel.mID, !panels.IsHidden(panel.mID));
+        }
+      }
+      followLite();
+    };
+    followPanels();
+    const auto streamPanels = panels.Changed().Subscribe(followPanels);
+    settings.SetOnClosed(followLite);
+    tray.SetOnStreams([&panels, &streams, &settings] {
+      for (auto& update: streams.TakeUpdates()) {
+        panels.UpdatePanel(update.mPanel, update.mApply);
+      }
+      settings.Invalidate();
+    });
     // A document's page count arrived, or a reload moved its page: the
     // panels take the page (M8b, DOC-1), and the settings window and the
     // quick menu show it. Cleared before any of them goes (it waits for a
@@ -620,6 +850,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       if (options.mSettingsWelcome) {
         settings.ShowWelcome();
       }
+      if (options.mSelectPanel != 0) {
+        settings.Select(options.mSelectPanel);
+      }
       settings.Show();
     }
     if (!options.mDebugInfoZip.empty()) {
@@ -634,15 +867,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       Host::Support::SaveBundle(std::move(request));
     }
     exitCode = tray.Run();
+    if (restart) {
+      panels.FlushSettings();
+      restartAfter = std::pair {restartWithSettings, settings.SelectedPanel()};
+    }
     hands.Stop();
     keyboard.LogLastStats();
     injectingSink.LogLastStats();
     renderer.Stop();
   });
 
-  Log::Info("Host exiting");
+  Log::Info("Host exiting{}", restartAfter ? ", to start again" : "");
   Log::Stop();
   ReleaseMutex(single);
   CloseHandle(single);
+  if (restartAfter) {
+    StartAgain(options, restartAfter->first, restartAfter->second);
+  }
   return exitCode;
 }

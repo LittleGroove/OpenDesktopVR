@@ -245,6 +245,9 @@ void StreamSender::Run() {
       if (config.mLastAddress) {
         extra.push_back(config.mLastAddress->mAddress);
       }
+      if (config.mAllowLoopback) {
+        extra.push_back(Loopback());// tests: this PC, as pairing asks it too
+      }
       for (const auto& reply: Discover(config.mPort, Crypto::Fingerprint(config.mReceiverKey), 800, extra, config.mAllowLoopback, config.mBroadcast)) {
         candidates.push_back(reply.mEndpoint);
       }

@@ -573,7 +573,7 @@ void RenderLoop::Impl::Publish() {
     const auto& definition = mPanels[i]->mDefinition;
     TouchPanel panel {.mID = definition.mID, .mName = definition.mName, .mTouch = definition.mTouch, .mScroll = definition.mScroll,
       .mKeyboard = definition.mKind == PanelKind::Keyboard, .mDocument = definition.mKind == PanelKind::Document,
-      .mEdgeTaps = definition.mPageEdgeTaps, .mFlicks = definition.mPageFlicks};
+      .mEdgeTaps = definition.mPageEdgeTaps, .mFlicks = definition.mPageFlicks, .mStream = IsReceivingStream(definition)};
     if (mPanels[i]->mSource) {
       panel.mTarget = mPanels[i]->mSource->Input();
     }

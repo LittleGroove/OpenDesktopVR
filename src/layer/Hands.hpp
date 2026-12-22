@@ -70,6 +70,9 @@ class Hands {
     // The panels composed this frame (their quads are in LOCAL space)
     std::span<const ComposedPanel> mPanels;
     std::optional<XrPosef> mHead;// in LOCAL space
+    // The display time as QPC (XR_KHR_win32_convert_performance_counter_time;
+    // 0 where the runtime can't convert): streams time pictures by it (SM-12)
+    int64_t mDisplayQpc {0};
   };
 
   // True if this frame needs the head pose (a sample goes to the host)

@@ -40,6 +40,8 @@ bool RulesPresent(const std::filesystem::path& program, uint16_t port) noexcept;
 long AddRules(const std::filesystem::path& program, uint16_t port) noexcept;
 // Needs an administrator: removes them; S_OK if there were none
 long RemoveRules() noexcept;
+// Either rule exists, for any program or port (uninstalling). Needs no rights.
+bool AnyRule() noexcept;
 
 // From the unelevated program: runs `program` elevated with `arguments`
 // (Windows asks the user) and waits for it. Its exit code, or nullopt if

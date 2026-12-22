@@ -52,7 +52,7 @@ odvr_executable(
   odvr-setup-stub
   WIN32
   SOURCES setup/SetupMain.cpp setup/setup.manifest
-  DEPS odvr::install odvr::registration odvr::core comctl32 shell32
+  DEPS odvr::install odvr::registration odvr::streamlink odvr::core comctl32 shell32
 )
 odvr_executable(
   odvr-pack

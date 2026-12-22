@@ -21,10 +21,14 @@ constexpr Render::PixelSize CardSize {1280, 720};
 
 }// namespace
 
-StreamSource::StreamSource(Render::GpuDevice& gpu, std::shared_ptr<StreamReceiver> receiver, std::function<std::wstring()> describe,
-  Render::MarkDirty markDirty)
-  : mGpu(gpu), mReceiver(std::move(receiver)), mDescribe(std::move(describe)), mMarkDirty(std::move(markDirty)) {
+StreamSource::StreamSource(
+  Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe, Render::MarkDirty markDirty)
+  : mGpu(gpu), mGetReceiver(std::move(receiver)), mDescribe(std::move(describe)), mMarkDirty(std::move(markDirty)) {
+  if (mGetReceiver) {
+    mReceiver = mGetReceiver();
+  }
   if (mReceiver) {
+    mReceiver->SetAdapter(mGpu.AdapterLuid());
     mReceiver->SetMarkDirty(mMarkDirty);
   }
   if (const auto dwrite = mGpu.DWrite()) {
@@ -43,6 +47,32 @@ StreamSource::StreamSource(Render::GpuDevice& gpu, std::shared_ptr<StreamReceive
 StreamSource::~StreamSource() {
   if (mReceiver) {
     mReceiver->SetMarkDirty({});
+  }
+}
+
+void StreamSource::FollowReceiver() {
+  auto receiver = mGetReceiver ? mGetReceiver() : nullptr;
+  if (receiver == mReceiver) {
+    return;
+  }
+  if (mReceiver) {
+    mReceiver->SetMarkDirty({});
+  }
+  mReceiver = std::move(receiver);
+  // What the old one showed goes; the card until the new one has a picture
+  mShared = nullptr;
+  mSharedMutex = nullptr;
+  mCopy = nullptr;
+  mBitmap = nullptr;
+  mGeneration = 0;
+  mPicture = 0;
+  mHavePicture = false;
+  if (mReceiver) {
+    mReceiver->SetAdapter(mGpu.AdapterLuid());
+    mReceiver->SetMarkDirty(mMarkDirty);
+  }
+  if (mMarkDirty) {
+    mMarkDirty();
   }
 }
 
@@ -154,6 +184,7 @@ void StreamSource::DrawCard(ID2D1DeviceContext2* context, Render::PixelSize size
 }
 
 void StreamSource::Maintain(TimeUtil::TimePoint) {
+  FollowReceiver();
   // The card's text (once a second): redrawn if it changed
   if (!mDescribe || mHavePicture) {
     return;

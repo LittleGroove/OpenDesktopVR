@@ -357,12 +357,15 @@ Hook_xrCreateApiLayerInstance(const XrInstanceCreateInfo* info, const XrApiLayer
       plan = WithoutLayerAdditions(gameExtensions);
     } else {
       const auto support = ProbeInstanceExtension(nextGetProcAddr, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
-      plan = PlanExtensions(gameExtensions, support);
+      const auto timeSupport =
+        ProbeInstanceExtension(nextGetProcAddr, TimeConversionExtension);
+      plan = PlanExtensions(gameExtensions, support, timeSupport);
       Log::Info(
-        "Application '{}'; hand tracking below us: {}; enabled by {}",
+        "Application '{}'; hand tracking below us: {}; enabled by {}; time conversion: {}",
         state->mApplicationName,
         SupportName(support),
-        plan.Who());
+        plan.Who(),
+        SupportName(timeSupport));
     }
     modified.enabledExtensionNames = plan.mNames.data();
     modified.enabledExtensionCount = static_cast<uint32_t>(plan.mNames.size());
@@ -374,9 +377,9 @@ Hook_xrCreateApiLayerInstance(const XrInstanceCreateInfo* info, const XrApiLayer
   }
 
   auto result = nextCreate(&modified, &chained, instance);
-  if (result == XR_ERROR_EXTENSION_NOT_PRESENT && plan.mLayerAddsHandTracking) {
-    // XR-7: "unknown" turned out to be "no"; retry once without it
-    Log::Info("The runtime refused XR_EXT_hand_tracking; creating the instance without it");
+  if (result == XR_ERROR_EXTENSION_NOT_PRESENT && plan.LayerAddsAny()) {
+    // XR-7: "unknown" turned out to be "no"; retry once without our additions
+    Log::Info("The runtime refused an extension we added; creating the instance without our additions");
     plan = WithoutLayerAdditions({info->enabledExtensionNames, info->enabledExtensionCount});
     result = nextCreate(info, &chained, instance);
   }
@@ -388,7 +391,8 @@ Hook_xrCreateApiLayerInstance(const XrInstanceCreateInfo* info, const XrApiLayer
   ThreadUtil::CatchAll("xrCreateInstance bookkeeping", [&] {
     state->mInstance = *instance;
     state->mHandTrackingEnabled = plan.mGameEnabledHandTracking || plan.mLayerAddsHandTracking;
-    state->mNext.Load(*instance, nextGetProcAddr, state->mHandTrackingEnabled);
+    state->mTimeConversionEnabled = plan.mGameEnabledTimeConversion || plan.mLayerAddsTimeConversion;
+    state->mNext.Load(*instance, nextGetProcAddr, state->mHandTrackingEnabled, state->mTimeConversionEnabled);
     if (state->mNext.xrGetInstanceProperties) {
       XrInstanceProperties properties {XR_TYPE_INSTANCE_PROPERTIES};
       if (XR_SUCCEEDED(state->mNext.xrGetInstanceProperties(*instance, &properties))) {

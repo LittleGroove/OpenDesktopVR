@@ -123,11 +123,25 @@ std::string DescribeLayers(const std::vector<Registration::LayerEntry>& layers) 
 BundleResult WriteBundle(const fs::path& zipPath, const BundleSources& sources) noexcept {
   BundleResult result;
   try {
-    Builder builder {sources.mRedaction};
+    // Streams' other computers, from every profile: their names are hidden
+    // in the logs too (SM-10)
+    auto redaction = sources.mRedaction;
+    const auto& data = sources.mDataFolder;
+    if (!data.empty()) {
+      auto settingsFiles = FilesIn(data / L"profiles", [](const std::wstring& name) { return EndsWith(name, L".json"); });
+      settingsFiles.push_back({data / L"settings.json", {}});
+      for (const auto& file: settingsFiles) {
+        if (const auto text = FileUtil::ReadAll(file.mPath)) {
+          for (auto& name: StreamPeerNames(*text)) {
+            redaction.mComputerNames.push_back(std::move(name));
+          }
+        }
+      }
+    }
+    Builder builder {redaction};
     for (const auto& [name, text]: sources.mTexts) {
       builder.AddText(name, text);
     }
-    const auto& data = sources.mDataFolder;
     if (!data.empty()) {
       if (FileUtil::Exists(data / L"settings.json")) {
         builder.AddFile("settings/settings.json", data / L"settings.json", true);
@@ -167,7 +181,8 @@ BundleResult WriteBundle(const fs::path& zipPath, const BundleSources& sources) 
         readme += "- " + note + "\r\n";
       }
     }
-    readme += "\r\nPaths have the user's folder replaced by %USERPROFILE% or <user>. Crash dumps are as written.\r\n";
+    readme += "\r\nPaths have the user's folder replaced by %USERPROFILE% or <user>, computers' names by <computer> and home "
+              "network addresses by <address>. Crash dumps are as written.\r\n";
     builder.Add("README.txt", readme);
 
     result.mFiles = builder.mZip.FileCount();

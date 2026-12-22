@@ -98,6 +98,10 @@ class StreamReceiver {
   // Tells the sending side this panel is gone (remove), then lets go
   void SendUnlink();
   void Detach();
+  // The service let go of it (its panel went, or the service is going): the
+  // session ends and no other comes, so nothing calls the service again.
+  // The renderer's source may hold it a moment longer.
+  void Shutdown();
   bool Connected() const noexcept {
     return mConnected.load();
   }
@@ -116,6 +120,10 @@ class StreamReceiver {
   Shown Latest() const;
   // The source's "new content" callback (empty when the source goes)
   void SetMarkDirty(std::function<void()> markDirty);
+  // The renderer's graphics card (its source says, and says again when the
+  // renderer moves to the game's card): decoding moves there with the next
+  // picture, so the shared texture opens on the renderer's device
+  void SetAdapter(LUID adapter);
 
   // What the panel's page and its waiting card say
   std::wstring Describe() const;
@@ -169,6 +177,8 @@ class StreamReceiver {
   std::size_t mEncodedBytes {0};
   bool mWantKeyframe {true};
   std::optional<VideoDevice> mDevice;
+  mutable std::mutex mAdapterMutex;
+  std::optional<LUID> mAdapter;// from SetAdapter
   std::unique_ptr<VideoDecoder> mDecoder;
   uint32_t mDecoderWidth {0};
   uint32_t mDecoderHeight {0};
@@ -206,6 +216,7 @@ class StreamReceiver {
   int64_t mStreamStart {0};
 
   std::atomic<bool> mStop {false};
+  std::atomic<bool> mShutDown {false};
   std::thread mDecodeThread;
   std::thread mPresentThread;
 

@@ -110,6 +110,7 @@ struct InstanceState {
   LayerConfig mConfig;
   bool mPassthrough {false};
   bool mHandTrackingEnabled {false};
+  bool mTimeConversionEnabled {false};
   std::string mApplicationName;
   std::string mRuntimeName;
   // For the host's diagnostics (M6c; CMP-1, CMP-2, CMP-7)

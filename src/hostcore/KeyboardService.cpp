@@ -67,6 +67,9 @@ struct KeyboardService::Impl {
 
   // Where keys go: the last finger press on a captured panel
   std::optional<Pointer::Target> mTarget;
+  // ... or on a receiving stream panel (ADR-053): its keys go to the other computer
+  std::optional<uint64_t> mStreamTarget;
+  std::function<void(uint64_t, const VirtualKeyStroke&)> mStreamKeys;
   uint64_t mTargetPanel {0};
   std::wstring mTargetName;
 
@@ -277,6 +280,7 @@ void KeyboardService::Pressed(const TouchPanel& panel, const Pointer::Target& ta
   auto& impl = *mImpl;
   const bool newTarget = !impl.mTarget || impl.mTarget->mWindow != target.mWindow;
   impl.mTarget = target;
+  impl.mStreamTarget.reset();
   impl.mTargetPanel = panel.mID;
   impl.mTargetName = panel.mName;
   impl.mModel->SetTarget(panel.mName);
@@ -300,6 +304,60 @@ void KeyboardService::Pressed(const TouchPanel& panel, const Pointer::Target& ta
   }
   for (const auto delay: AutoShow::TapChecks) {
     impl.mMonitor->Poke(delay, true);// VK-2
+  }
+}
+
+namespace {
+
+// The auto-show logic tells targets apart by window handle; a stream panel
+// has none, so it gets a value no window handle has (high bit set)
+HWND StreamKey(uint64_t panel) noexcept {
+  return reinterpret_cast<HWND>(static_cast<uintptr_t>(0x8000'0000'0000'0000ull | (panel & 0x7FFF'FFFF'FFFF'FFFFull)));
+}
+
+}// namespace
+
+void KeyboardService::SetStreamKeys(std::function<void(uint64_t panel, const VirtualKeyStroke& stroke)> send) {
+  std::scoped_lock lock(mImpl->mMutex);
+  mImpl->mStreamKeys = std::move(send);
+}
+
+void KeyboardService::PressedStream(const TouchPanel& panel, float x, float y, uint32_t width, uint32_t height) {
+  std::scoped_lock lock(mImpl->mMutex);
+  auto& impl = *mImpl;
+  const bool newTarget = impl.mStreamTarget != panel.mID;
+  impl.mTarget.reset();
+  impl.mStreamTarget = panel.mID;
+  impl.mTargetPanel = panel.mID;
+  impl.mTargetName = panel.mName;
+  impl.mModel->SetTarget(panel.mName);
+  if (newTarget) {
+    impl.mModel->SetPreview(panel.mID, std::nullopt);
+  }
+  if (!impl.mSettings.mEnabled) {
+    return;
+  }
+  // The local caret monitor has nothing to watch: the other computer reports
+  if (impl.mWatched) {
+    impl.mWatched = nullptr;
+    impl.mMonitor->SetWindow(nullptr);
+  }
+  const POINT point {static_cast<LONG>(x * static_cast<float>(width)), static_cast<LONG>(y * static_cast<float>(height))};
+  impl.mAutoShow.Tapped(SecondsNow(), StreamKey(panel.mID), point);
+}
+
+void KeyboardService::StreamText(uint64_t panel, bool typing, const std::optional<std::array<float, 4>>& caret, uint32_t width,
+  uint32_t height) {
+  std::scoped_lock lock(mImpl->mMutex);
+  auto& impl = *mImpl;
+  std::optional<RECT> rect;
+  if (caret) {
+    rect = RECT {static_cast<LONG>((*caret)[0] * static_cast<float>(width)), static_cast<LONG>((*caret)[1] * static_cast<float>(height)),
+      static_cast<LONG>((*caret)[2] * static_cast<float>(width)), static_cast<LONG>((*caret)[3] * static_cast<float>(height))};
+  }
+  impl.Apply(impl.mAutoShow.Caret(SecondsNow(), StreamKey(panel), typing, rect));
+  if (impl.mStreamTarget == panel) {
+    impl.mModel->SetPreview(panel, typing ? rect : std::nullopt);
   }
 }
 
@@ -411,6 +469,12 @@ void KeyboardService::Impl::OnKey(int key, double now) {
 }
 
 void KeyboardService::Impl::Send(const VirtualKeyStroke& stroke) {
+  if (mStreamTarget) {
+    if (mStreamKeys) {
+      mStreamKeys(*mStreamTarget, stroke);
+    }
+    return;
+  }
   if (!mTarget || !IsWindow(mTarget->mWindow)) {
     ++mNoTarget;
     mModel->NoTarget();// "Tap a text field first" (doc 07)

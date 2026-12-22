@@ -70,6 +70,8 @@ struct TouchPanel {
   bool mDocument {false};
   bool mEdgeTaps {true};
   bool mFlicks {true};
+  // A receiving stream (ADR-053): input goes to the other computer
+  bool mStream {false};
   // Where input goes (window panels); nullopt for content that takes none
   std::optional<Render::InputTarget> mTarget;
   bool operator==(const TouchPanel& other) const noexcept;

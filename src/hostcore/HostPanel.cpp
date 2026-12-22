@@ -91,7 +91,11 @@ PanelDefinition NewStreamPanel(std::size_t existingPanels) {
 }
 
 bool OnlySendingStreams(const std::vector<PanelDefinition>& panels) noexcept {
-  return !panels.empty() && std::ranges::all_of(panels, [](const PanelDefinition& panel) { return IsSendingStream(panel); });
+  const auto unset = [](const PanelDefinition& panel) {
+    return panel.mKind == PanelKind::Stream && panel.mStream.mRole == StreamRole::Unset;
+  };
+  return std::ranges::any_of(panels, IsSendingStream)
+    && std::ranges::all_of(panels, [&](const PanelDefinition& panel) { return IsSendingStream(panel) || unset(panel); });
 }
 
 std::wstring DocumentPanelName(const std::wstring& path) {

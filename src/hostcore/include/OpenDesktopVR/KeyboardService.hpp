@@ -24,6 +24,7 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -54,6 +55,16 @@ class KeyboardService final : public TypingSink, public PressListener {
 
   // At exit, after the hand thread stopped
   void LogLastStats();
+
+  // Streams (ADR-053): keys for a receiving stream panel go to the other
+  // computer through `send` (it must not wait)
+  void SetStreamKeys(std::function<void(uint64_t panel, const VirtualKeyStroke& stroke)> send);
+  // Hand thread: a finger press on a stream panel, at (x, y) of the other
+  // computer's window (fractions of its inside, `width` x `height` pixels)
+  void PressedStream(const TouchPanel& panel, float x, float y, uint32_t width, uint32_t height);
+  // Any thread: the other computer's text box, its caret as fractions of the
+  // window's inside (VK-1, as a window panel's caret)
+  void StreamText(uint64_t panel, bool typing, const std::optional<std::array<float, 4>>& caret, uint32_t width, uint32_t height);
 
  private:
   struct Impl;

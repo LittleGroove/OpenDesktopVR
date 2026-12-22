@@ -16,6 +16,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <functional>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,10 @@ class TrayIcon {
   void PostDocumentsChanged() noexcept;
   // This thread: also run on that message (the hands' page turns)
   void SetOnDocuments(std::function<void()> onDocuments);
+  // Any thread: streams have changes for the panels (ADR-053), applied on
+  // this thread by `onStreams`. Only posts; repeats while one waits merge.
+  void PostStreamsChanged() noexcept;
+  void SetOnStreams(std::function<void()> onStreams);
   // Runs the message loop until Exit; returns the exit code
   int Run();
 
@@ -64,6 +69,8 @@ class TrayIcon {
   std::vector<std::string> mMenuProfiles;
   HWND mWindow {nullptr};
   std::function<void()> mOnDocuments;
+  std::function<void()> mOnStreams;
+  std::atomic<bool> mStreamsPosted {false};
   UINT mTaskbarCreated {0};
   bool mIconAdded {false};
   Notice mNotice {Notice::Administrator};// the last one shown

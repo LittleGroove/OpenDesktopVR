@@ -48,6 +48,10 @@ struct StreamService::PairJob {
   std::atomic<bool> mRunning {true};
 };
 
+bool StreamService::IsLinked(const PanelDefinition& panel) {
+  return Linked(panel);
+}
+
 StreamService::StreamService(Options options) : mOptions(std::move(options)), mComputerName(Streams::ComputerName()) {
   if (!mWinsock.Ok()) {
     Log::Warning("Streams: Windows' networking didn't start; streams are off");
@@ -76,6 +80,9 @@ StreamService::~StreamService() {
     jobs.swap(mPairJobs);
   }
   senders.clear();
+  for (auto& [id, receiver]: receivers) {
+    receiver->Shutdown();
+  }
   receivers.clear();
   for (auto& [id, job]: jobs) {
     if (job->mThread.joinable()) {
@@ -223,6 +230,9 @@ void StreamService::SetPanels(const std::vector<PanelDefinition>& panels) {
     }
   }
   oldSenders.clear();
+  for (auto& receiver: oldReceivers) {
+    receiver->Shutdown();
+  }
   oldReceivers.clear();
   if (anyReceiving) {
     StartListening();
@@ -316,7 +326,7 @@ void StreamService::StopListening() {
     mListenThread.join();
   }
   mDiscovery.reset();
-  Log::Info("Streams: no receiving panel; stopped waiting for sending computers");
+  Log::Info("Streams: stopped waiting for sending computers");
 }
 
 void StreamService::Listen() {
@@ -607,6 +617,61 @@ void StreamService::Input(uint64_t panel, const InputEvent& event) {
   }
 }
 
+void StreamService::Key(uint64_t panel, const VirtualKeyStroke& stroke) {
+  const auto receiver = ReceiverFor(panel);
+  if (!receiver) {
+    return;
+  }
+  const uint8_t mods = static_cast<uint8_t>((stroke.mShift ? ModShift : 0) | (stroke.mControl ? ModControl : 0) | (stroke.mAlt ? ModAlt : 0));
+  if (stroke.mScanCode != 0) {
+    InputEvent event {};
+    event.mKind = InputKeyDown;
+    event.mMods = mods;
+    event.mVk = stroke.mVirtualKey;
+    event.mScan = stroke.mScanCode;
+    receiver->Input(event);
+    event.mKind = InputKeyUp;
+    receiver->Input(event);
+    return;
+  }
+  for (const wchar_t unit: stroke.mText) {
+    InputEvent event {};
+    event.mKind = InputText;
+    event.mScan = static_cast<uint16_t>(unit);
+    receiver->Input(event);
+  }
+}
+
+std::optional<StreamService::WindowPoint> StreamService::PanelPoint(uint64_t panel, float u, float v) const {
+  std::shared_ptr<StreamReceiver> receiver;
+  Render::Crop crop;
+  {
+    std::scoped_lock lock(mMutex);
+    const auto definition = PanelLocked(panel);
+    if (!definition) {
+      return std::nullopt;
+    }
+    crop = definition->mCrop;
+    if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
+      receiver = it->second;
+    }
+  }
+  if (!receiver) {
+    return std::nullopt;
+  }
+  const auto [width, height] = receiver->ContentSize();
+  if (width == 0 || height == 0) {
+    return std::nullopt;
+  }
+  const auto kept = crop.Apply({width, height});
+  WindowPoint point;
+  point.mX = (static_cast<float>(kept.mLeft) + std::clamp(u, 0.0f, 1.0f) * static_cast<float>(kept.mWidth)) / static_cast<float>(width);
+  point.mY = (static_cast<float>(kept.mTop) + std::clamp(v, 0.0f, 1.0f) * static_cast<float>(kept.mHeight)) / static_cast<float>(height);
+  point.mWidth = width;
+  point.mHeight = height;
+  return point;
+}
+
 bool StreamService::Connected(uint64_t panel) const {
   std::scoped_lock lock(mMutex);
   if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {
@@ -682,60 +747,62 @@ void StreamService::CheckFirewall() {
   if (mOptions.mTestInstance) {
     return;
   }
-  std::scoped_lock lock(mFirewallMutex);
-  if (mFirewall == Firewall::Asking) {
-    return;
-  }
-  if (mFirewallThread.joinable()) {
-    mFirewallThread.join();
-  }
-  mFirewallThread = std::thread([this] {
-    ThreadUtil::CatchAll("stream firewall check", [this] {
-      winrt::init_apartment(winrt::apartment_type::multi_threaded);
-      const bool present = Streams::Firewall::RulesPresent(mOptions.mProgram, mOptions.mPort);
-      winrt::uninit_apartment();
-      {
-        std::scoped_lock lock(mFirewallMutex);
-        if (mFirewall != Firewall::Asking) {
-          mFirewall = present ? Firewall::Present : Firewall::Missing;
-        }
-      }
-      if (mOptions.mNotifyUi) {
-        mOptions.mNotifyUi();
-      }
-    });
-  });
+  StartFirewallWork(false);
 }
 
 void StreamService::AllowStreams() {
   if (mOptions.mTestInstance) {
     return;
   }
+  StartFirewallWork(true);
+}
+
+// One worker at a time. The last one is joined outside the lock (it takes
+// the lock as it ends), and only once it has finished (mFirewallBusy).
+void StreamService::StartFirewallWork(bool ask) {
+  std::thread finished;
+  {
+    std::scoped_lock lock(mFirewallMutex);
+    if (mFirewallBusy) {
+      return;// a check or a request is running; it reports when done
+    }
+    mFirewallBusy = true;
+    if (ask) {
+      mFirewall = Firewall::Asking;
+    }
+    finished = std::move(mFirewallThread);
+  }
+  if (finished.joinable()) {
+    finished.join();
+  }
   std::scoped_lock lock(mFirewallMutex);
-  if (mFirewall == Firewall::Asking) {
-    return;
-  }
-  if (mFirewallThread.joinable()) {
-    mFirewallThread.join();
-  }
-  mFirewall = Firewall::Asking;
-  mFirewallThread = std::thread([this] {
-    ThreadUtil::CatchAll("stream firewall", [this] {
-      Log::Info("Streams: asking Windows to let other computers of this network stream here (an administrator prompt)");
-      const auto code = Streams::Firewall::RunElevated(mOptions.mProgram, std::format(L"--allow-streams {}", mOptions.mPort));
+  mFirewallThread = std::thread([this, ask] {
+    std::optional<Firewall> result;
+    ThreadUtil::CatchAll("stream firewall", [&] {
+      std::optional<DWORD> code;
+      if (ask) {
+        Log::Info("Streams: asking Windows to let other computers of this network stream here (an administrator prompt)");
+        code = Streams::Firewall::RunElevated(mOptions.mProgram, std::format(L"--allow-streams {}", mOptions.mPort));
+      }
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
       const bool present = Streams::Firewall::RulesPresent(mOptions.mProgram, mOptions.mPort);
       winrt::uninit_apartment();
-      Log::Info("Streams: the firewall step {}; the rule is {}", code ? std::format("ended with {}", *code) : std::string("was declined"),
-        present ? "there" : "not there");
-      {
-        std::scoped_lock lock(mFirewallMutex);
-        mFirewall = present ? Firewall::Present : Firewall::Refused;
-      }
-      if (mOptions.mNotifyUi) {
-        mOptions.mNotifyUi();
+      if (ask) {
+        Log::Info("Streams: the firewall step {}; the rule is {}",
+          code ? std::format("ended with {}", *code) : std::string("was declined"), present ? "there" : "not there");
+        result = present ? Firewall::Present : Firewall::Refused;
+      } else {
+        result = present ? Firewall::Present : Firewall::Missing;
       }
     });
+    {
+      std::scoped_lock lock(mFirewallMutex);
+      mFirewall = result.value_or(ask ? Firewall::Refused : Firewall::Unknown);
+      mFirewallBusy = false;
+    }
+    if (mOptions.mNotifyUi) {
+      mOptions.mNotifyUi();
+    }
   });
 }
 

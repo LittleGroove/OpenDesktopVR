@@ -420,11 +420,36 @@ namespace {
 
 // Windows and documents share one grid of spots
 std::size_t GridPanels(const std::vector<PanelDefinition>& panels) {
-  return static_cast<std::size_t>(
-    std::ranges::count_if(panels, [](const auto& p) { return p.mKind == PanelKind::Window || p.mKind == PanelKind::Document; }));
+  return static_cast<std::size_t>(std::ranges::count_if(panels, [](const auto& p) {
+    return p.mKind == PanelKind::Window || p.mKind == PanelKind::Document || p.mKind == PanelKind::Stream;
+  }));
 }
 
 }// namespace
+
+uint64_t PanelManager::AddStream(bool reread) {
+  uint64_t id = 0;
+  Edit([&](std::vector<PanelDefinition>& panels) {
+    auto panel = NewStreamPanel(GridPanels(panels));
+    id = panel.mID;
+    Log::Info("Panels: added a stream panel");
+    panels.push_back(std::move(panel));
+  }, reread);
+  return id;
+}
+
+bool PanelManager::UpdatePanel(uint64_t panelID, const std::function<void(PanelDefinition&)>& change) {
+  bool found = false;
+  Edit([&](std::vector<PanelDefinition>& panels) {
+    for (auto& panel: panels) {
+      if (panel.mID == panelID) {
+        change(panel);
+        found = true;
+      }
+    }
+  }, false);
+  return found;
+}
 
 uint64_t PanelManager::AddDocument(const std::wstring& path, bool reread) {
   uint64_t id = 0;
@@ -681,7 +706,8 @@ void PanelManager::SetHands(const HandSettings& hands) {
 void PanelManager::Push() {
   std::vector<PanelDefinition> enabled;
   for (const auto& panel: mPanels) {
-    if (panel.mEnabled) {
+    // A stream panel shows in VR only on the receiving side (ADR-053)
+    if (panel.mEnabled && (panel.mKind != PanelKind::Stream || IsReceivingStream(panel))) {
       enabled.push_back(panel);
     }
   }

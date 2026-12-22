@@ -199,7 +199,9 @@ inline bool IsSendingStream(const PanelDefinition& panel) noexcept {
 inline bool IsReceivingStream(const PanelDefinition& panel) noexcept {
   return panel.mKind == PanelKind::Stream && panel.mStream.mRole == StreamRole::Receiving;
 }
-// Lite mode (ADR-053): at least one panel, and every panel a sending stream
+// Lite mode (ADR-053): at least one sending stream, and every other panel a
+// stream not set up yet (adding a second stream to send doesn't leave lite
+// mode only to come back to it)
 bool OnlySendingStreams(const std::vector<PanelDefinition>& panels) noexcept;
 
 // A document panel's name until it's renamed: the file's name without its

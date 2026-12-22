@@ -301,6 +301,67 @@ int main() {
     Check(back && back->SameContent(panel), "not part of the content: changing it doesn't restart the capture");
   });
 
+  Scenario("Stream panels in settings.json (ADR-053): the link and every setting kept, hand edits brought into range", [] {
+    auto panel = NewStreamPanel(2);
+    Check(panel.mKind == PanelKind::Stream && panel.mStream.mRole == StreamRole::Unset && panel.mID != 0,
+      "a new one: neither sending nor receiving");
+    panel.mStream.mRole = StreamRole::Receiving;
+    panel.mStream.mLink = std::string(32, 'a');
+    panel.mStream.mPeerKey = std::string(64, 'b');
+    panel.mStream.mPeerName = L"Desk PC";
+    panel.mStream.mVolume = 0.5f;
+    panel.mStream.mMuteWhileHidden = true;
+    panel.mStream.mBufferMs = 450;
+    panel.mStream.mSoundDelayMs = -120;
+    panel.mStream.mHeadsetTiming = false;
+    panel.mStream.mMeanMbps = 12;
+    panel.mStream.mMaxWidth = 1280;
+    auto json = PanelConfig::ToJson(panel);
+    Check(json["kind"] == "stream" && json["stream"]["role"] == "receiving" && !json.contains("document"),
+      "stored as a stream, receiving");
+    auto back = PanelConfig::FromJson(json);
+    Check(back && back->mKind == PanelKind::Stream && back->mStream == panel.mStream, "read back the same, every setting");
+    Check(back && back->SameContent(panel), "the same content");
+    auto relinked = panel;
+    relinked.mStream.mLink = std::string(32, 'c');
+    Check(!relinked.SameContent(panel), "a new link is new content (the source starts afresh)");
+    auto tuned = panel;
+    tuned.mStream.mVolume = 0.9f;
+    Check(tuned.SameContent(panel), "a volume change isn't");
+    Check(IsReceivingStream(panel) && !IsSendingStream(panel), "receiving, not sending");
+
+    json["stream"]["role"] = "sideways";
+    json["stream"]["link"] = "not hex";
+    json["stream"]["peerKey"] = std::string(63, 'b');
+    json["stream"]["volume"] = 7.5;
+    json["stream"]["tuning"]["bufferMs"] = -40;
+    json["stream"]["tuning"]["meanMbps"] = 10000;
+    json["stream"]["tuning"]["soundDelayMs"] = "loud";
+    back = PanelConfig::FromJson(json);
+    Check(back && back->mStream.mRole == StreamRole::Unset, "an unknown role: not set up");
+    Check(back && back->mStream.mLink.empty() && back->mStream.mPeerKey.empty(), "a link or key that isn't hex of its size: none");
+    Check(back && back->mStream.mVolume == 1.0f && back->mStream.mBufferMs == 50 && back->mStream.mMeanMbps == 60,
+      "numbers brought into range");
+    Check(back && back->mStream.mSoundDelayMs == 0, "a number that isn't one: its default");
+    json.erase("stream");
+    back = PanelConfig::FromJson(json);
+    Check(back && back->mKind == PanelKind::Stream && back->mStream == StreamConfig {}, "no stream block: all defaults");
+  });
+
+  Scenario("Lite mode (ADR-053): only when every panel sends a stream or isn't set up yet", [] {
+    auto sending = NewStreamPanel(0);
+    sending.mStream.mRole = StreamRole::Sending;
+    auto unset = NewStreamPanel(1);
+    auto receiving = NewStreamPanel(2);
+    receiving.mStream.mRole = StreamRole::Receiving;
+    Check(!OnlySendingStreams({}), "no panels: not lite");
+    Check(OnlySendingStreams({sending}), "one sending stream: lite");
+    Check(OnlySendingStreams({sending, unset}), "and one not set up yet: still lite");
+    Check(!OnlySendingStreams({unset}), "only one not set up: not lite");
+    Check(!OnlySendingStreams({sending, receiving}), "a receiving stream: not lite");
+    Check(!OnlySendingStreams({sending, NewDocumentPanel(L"C:\\Flight\\Checklist.pdf", 3)}), "any other panel: not lite");
+  });
+
   Scenario("Document panels in settings.json (M8a): the path, the page counted from 1, nonsense refused", [] {
     auto panel = NewDocumentPanel(L"C:\\Flight\\Checklist.pdf", 4);
     Check(panel.mKind == PanelKind::Document && panel.mName == L"Checklist" && panel.mPage == 0 && panel.mID != 0,

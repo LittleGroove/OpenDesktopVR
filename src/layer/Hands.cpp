@@ -158,6 +158,7 @@ const XrCompositionLayerBaseHeader* Hands::Frame(const FrameInput& input, HostLi
   }
   Locate(input.mDisplayTime);
   mSample.mDisplayTime = input.mDisplayTime;
+  mSample.mDisplayQpc = input.mDisplayQpc;
   mSample.mFlags = 0;
   if (input.mHead) {
     const auto& p = *input.mHead;

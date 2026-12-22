@@ -74,7 +74,10 @@ std::string_view ExtensionPlan::Who() const noexcept {
   return "nobody";
 }
 
-ExtensionPlan PlanExtensions(std::span<const char* const> gameExtensions, Support handTracking) {
+ExtensionPlan PlanExtensions(
+  std::span<const char* const> gameExtensions,
+  Support handTracking,
+  Support timeConversion) {
   ExtensionPlan plan;
   plan.mNames.assign(gameExtensions.begin(), gameExtensions.end());
   plan.mGameEnabledHandTracking = Contains(gameExtensions, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
@@ -83,6 +86,12 @@ ExtensionPlan PlanExtensions(std::span<const char* const> gameExtensions, Suppor
     plan.mNames.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
     plan.mLayerAddsHandTracking = true;
   }
+  plan.mGameEnabledTimeConversion = Contains(gameExtensions, TimeConversionExtension);
+  // Only nice to have: added when the runtime says yes, never on "unknown"
+  if (!plan.mGameEnabledTimeConversion && timeConversion == Support::Supported) {
+    plan.mNames.push_back(TimeConversionExtension);
+    plan.mLayerAddsTimeConversion = true;
+  }
   return plan;
 }
 
@@ -90,6 +99,7 @@ ExtensionPlan WithoutLayerAdditions(std::span<const char* const> gameExtensions)
   ExtensionPlan plan;
   plan.mNames.assign(gameExtensions.begin(), gameExtensions.end());
   plan.mGameEnabledHandTracking = Contains(gameExtensions, XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+  plan.mGameEnabledTimeConversion = Contains(gameExtensions, TimeConversionExtension);
   return plan;
 }
 

@@ -3,6 +3,7 @@
 
 #include "SettingsWindow.hpp"
 
+#include "SettingsControls.hpp"
 #include "UpdateService.hpp"
 
 #include <OpenDesktopVR/DocumentFormats.hpp>
@@ -15,6 +16,7 @@
 #include <OpenDesktopVR/PanelPlacement.hpp>
 #include <OpenDesktopVR/QuickMenu.hpp>
 #include <OpenDesktopVR/Product.hpp>
+#include <OpenDesktopVR/StreamService.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 #include <OpenDesktopVR/Theme.hpp>
 #include <OpenDesktopVR/UpdatePolicy.hpp>
@@ -41,6 +43,8 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND window, UINT m
 
 namespace OpenDesktopVR::Host {
 
+using namespace SettingsControls;
+
 namespace {
 
 constexpr wchar_t WindowClass[] = L"OpenDesktopVR.Settings";
@@ -55,6 +59,7 @@ constexpr UINT_PTR PreviewTimer = 4;// the live preview: has the panel changed?
 constexpr UINT PreviewCheckMs = 100;
 constexpr UINT_PTR DiagnosticsTimer = 5;// the Diagnostics tab: has its content changed?
 constexpr UINT DiagnosticsCheckMs = 1000;
+constexpr UINT_PTR StreamTimer = 6;// a stream's pairing code: its time left
 constexpr float PreviewMaxHeight = 220;
 constexpr UINT PaintIntervalMs = 33;// at most about 30 paints a second
 constexpr int TailFrames = 15;      // half a second after the last input
@@ -70,8 +75,6 @@ constexpr float ListWidth = 300;
 constexpr float PickerThumbnailHeight = 54;// the window picker's pictures
 constexpr float PickerProgramColumn = 200;
 
-constexpr auto Clamp = ImGuiSliderFlags_AlwaysClamp;
-
 // A document panel's second line in the list (M8a)
 std::string DocumentLine(const PanelDefinition& panel, const std::optional<Documents::DocumentStatus>& status) {
   if (!status || status->mState == Documents::DocumentState::Loading) {
@@ -81,15 +84,6 @@ std::string DocumentLine(const PanelDefinition& panel, const std::optional<Docum
     return "Can't show it";
   }
   return std::format("Page {} of {}", Documents::ClampPage(panel.mPage, status->mPageCount) + 1, status->mPageCount);
-}
-
-std::string Utf8(std::wstring_view text) {
-  return StringUtil::Narrow(text);
-}
-
-template <std::size_t N>
-void Fill(std::array<char, N>& buffer, std::wstring_view text) {
-  StringUtil::CopyTruncated(StringUtil::Narrow(text), buffer);
 }
 
 const char* TitleModeLabel(WindowMatch::TitleMode mode) {
@@ -121,29 +115,6 @@ bool IsInput(UINT message) noexcept {
   return (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) || (message >= WM_KEYFIRST && message <= WM_KEYLAST)
     || message == WM_MOUSELEAVE || message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_ACTIVATE
     || message == WM_INPUTLANGCHANGE;
-}
-
-// A dim "(?)" after the last item, explaining it on hover
-void Help(const char* text) {
-  ImGui::SameLine();
-  ImGui::TextDisabled("(?)");
-  ImGui::SetItemTooltip("%s", text);
-}
-
-// Drag fields: drag left or right to change the number, hold Shift for 4x
-// faster or Alt for 5x finer, double-click (or Ctrl+click) to type one.
-// Dear ImGui's own modifiers are 10x and 100x; 100x finer was too slow to
-// use, so the speed passed in undoes them (test round 5 asked how precise
-// placement can be before it gets cumbersome).
-float DragSpeed(float speed) {
-  const auto& io = ImGui::GetIO();
-  if (io.KeyAlt) {
-    speed *= 0.2f / 0.01f;
-  }
-  if (io.KeyShift) {
-    speed *= 4.0f / 10.0f;
-  }
-  return speed;
 }
 
 // A length kept in metres, shown and dragged in centimetres
@@ -541,6 +512,9 @@ void SettingsWindow::Destroy() {
   mOccluded = false;
   mFieldsFor = 0;
   mFieldsEdited = false;
+  mFirewallChecked = false;
+  mAutostartOn.reset();
+  mPairCodeFor = 0;
   mListing = {};// never waits for the worker
   if (mCapture) {
     mCapture->Cancel();// the session outlives the dialog (KY-4); it just ends
@@ -579,6 +553,12 @@ void SettingsWindow::Resize() {
 void SettingsWindow::SetScale(float scale) {
   mScale = std::clamp(scale, 0.5f, 4.0f);
   mRebuildFonts = true;
+}
+
+void SettingsWindow::RepaintInASecond() {
+  if (mWindow) {
+    SetTimer(mWindow, StreamTimer, 1000, nullptr);
+  }
 }
 
 void SettingsWindow::KeepPainting(int frames) {
@@ -656,6 +636,11 @@ LRESULT SettingsWindow::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
         CheckDiagnostics();
         return 0;
       }
+      if (wParam == StreamTimer) {
+        KillTimer(mWindow, StreamTimer);
+        KeepPainting(1);
+        return 0;
+      }
       if (wParam == PaintTimer) {
         Paint();
         if (mWindow && --mFramesLeft <= 0 && !mListing.Started()) {
@@ -690,6 +675,9 @@ LRESULT SettingsWindow::Handle(UINT message, WPARAM wParam, LPARAM lParam) {
       CommitTextFields();
       Destroy();
       Log::Info("Settings window closed");
+      if (mOnClosed) {
+        mOnClosed();
+      }
       return 0;
     case ReopenMessage:
       Destroy();
@@ -868,17 +856,24 @@ void SettingsWindow::BuildUi() {
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", Utf8(Product::Tagline).c_str());
-    const char* visibleLabel = "Show panels in VR";
-    const float visibleWidth
-      = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(visibleLabel).x;
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - visibleWidth));
-    // Show or hide all (PN-6): ticked while any panel is showing
-    bool showing = mPanels.AnyShowing();
-    if (ImGui::Checkbox(visibleLabel, &showing)) {
-      Log::Info("Panels {} (settings window)", mPanels.ToggleAll() ? "shown" : "hidden");
+    if (mLite) {
+      // ADR-053: nothing shows in VR here
+      ImGui::TextWrapped(
+        "This computer only sends streams, so Open Desktop VR runs light here: no VR panels, hands or keybinds. "
+        "Adding any other panel brings them back.");
+    } else {
+      const char* visibleLabel = "Show panels in VR";
+      const float visibleWidth
+        = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(visibleLabel).x;
+      ImGui::SameLine();
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - visibleWidth));
+      // Show or hide all (PN-6): ticked while any panel is showing
+      bool showing = mPanels.AnyShowing();
+      if (ImGui::Checkbox(visibleLabel, &showing)) {
+        Log::Info("Panels {} (settings window)", mPanels.ToggleAll() ? "shown" : "hidden");
+      }
+      ImGui::SetItemTooltip("Shows or hides all panels, like the keybind for it");
     }
-    ImGui::SetItemTooltip("Shows or hides all panels, like the keybind for it");
 
     if (ImGui::BeginTabBar("pages", ImGuiTabBarFlags_DrawSelectedOverline)) {
       // Tests (DU-3): each tab in turn, one a frame
@@ -923,12 +918,12 @@ void SettingsWindow::BuildUi() {
         ImGui::EndTabItem();
       }
       const auto keybindsFlags = (std::exchange(mSelectKeybinds, false) ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None) | cycle(1);
-      if (ImGui::BeginTabItem("Keybinds", nullptr, keybindsFlags)) {
+      if (!mLite && ImGui::BeginTabItem("Keybinds", nullptr, keybindsFlags)) {
         KeybindsPage(panels);
         ImGui::EndTabItem();
       }
       const auto handsFlags = (std::exchange(mSelectHands, false) ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None) | cycle(2);
-      if (ImGui::BeginTabItem("Hands", nullptr, handsFlags)) {
+      if (!mLite && ImGui::BeginTabItem("Hands", nullptr, handsFlags)) {
         HandsPage();
         ImGui::EndTabItem();
       }
@@ -969,7 +964,7 @@ void SettingsWindow::BuildUi() {
 void SettingsWindow::PanelList(const std::vector<PanelDefinition>& panels) {
   const float width = ListWidth * mScale;
   ImGui::BeginGroup();
-  if (ImGui::BeginChild("list", {width, -ImGui::GetFrameHeightWithSpacing() * 2}, ImGuiChildFlags_Borders)) {
+  if (ImGui::BeginChild("list", {width, -ImGui::GetFrameHeightWithSpacing() * 3}, ImGuiChildFlags_Borders)) {
     // Each row: the shown-in-VR toggle, then the name over what it shows
     // (doc 09 "Desktop UI")
     const float line = ImGui::GetTextLineHeight();
@@ -984,16 +979,23 @@ void SettingsWindow::PanelList(const std::vector<PanelDefinition>& panels) {
         edited.mEnabled = enabled;
         mPanels.Update(edited);
       }
-      ImGui::SetItemTooltip("%s", enabled ? "Shown in VR. Click to hide it." : "Hidden. Click to show it in VR.");
+      if (IsSendingStream(panel)) {
+        ImGui::SetItemTooltip("%s", enabled ? "Sent to the other computer. Click to stop." : "Not sent. Click to send it.");
+      } else {
+        ImGui::SetItemTooltip("%s", enabled ? "Shown in VR. Click to hide it." : "Hidden. Click to show it in VR.");
+      }
       ImGui::SameLine();
       ImGui::SetCursorPosY(top);
       const ImVec2 corner = ImGui::GetCursorScreenPos();
       if (ImGui::Selectable("##panel", panel.mID == mSelected, ImGuiSelectableFlags_None, {0, rowHeight})) {
         mSelected = panel.mID;
       }
-      const auto name = Utf8(panel.mName.empty() ? L"(no name)" : panel.mName);
+      const auto& shownName = IsSendingStream(panel) && !panel.mStream.mReceiverPanelName.empty() ? panel.mStream.mReceiverPanelName
+                                                                                                    : panel.mName;
+      const auto name = Utf8(shownName.empty() ? L"(no name)" : shownName);
       const auto program = StringUtil::FileNamePart(panel.mWindow.mExecutablePath);
       const auto showing = panel.mKind == PanelKind::TestPattern ? std::string {"Test pattern"}
+        : panel.mKind == PanelKind::Stream                       ? StreamLine(panel)
         : panel.mKind == PanelKind::Document                     ? DocumentLine(panel, mPanels.DocumentStatusOf(panel.mID))
         : !program.empty()                                       ? Utf8(program)
         : !panel.mWindow.mTitle.empty()                          ? Utf8(panel.mWindow.mTitle)
@@ -1029,6 +1031,13 @@ void SettingsWindow::PanelList(const std::vector<PanelDefinition>& panels) {
     }
     ImGui::EndPopup();
   }
+  // ADR-053: a window from another computer of this home network, or one of
+  // this computer's windows sent to another
+  if (ImGui::Button("Add a stream...", {width, 0})) {
+    CommitTextFields();
+    mSelected = mPanels.AddStream(false);
+  }
+  ImGui::SetItemTooltip("A window from another computer at home, with its sound; or one of yours, sent to another");
   ImGui::EndGroup();
 }
 
@@ -1045,14 +1054,25 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
   bool removed = false;
   const bool isWindow = panel.mKind == PanelKind::Window;
   const bool isDocument = panel.mKind == PanelKind::Document;
+  const bool isStream = panel.mKind == PanelKind::Stream;
+  const bool sending = IsSendingStream(panel);
+  const bool receiving = IsReceivingStream(panel);
 
   ImGui::PushFont(mFonts.mHeading);
-  ImGui::TextUnformatted(Utf8(panel.mName.empty() ? L"(no name)" : panel.mName).c_str());
+  const auto& heading = sending && !panel.mStream.mReceiverPanelName.empty() ? panel.mStream.mReceiverPanelName : panel.mName;
+  ImGui::TextUnformatted(Utf8(heading.empty() ? L"(no name)" : heading).c_str());
   ImGui::PopFont();
-  ImGui::TextDisabled("%s", isWindow ? "Shows a window from your desktop" : isDocument ? "Shows a document" : "A test pattern");
+  ImGui::TextDisabled("%s", isWindow ? "Shows a window from your desktop"
+      : isDocument                   ? "Shows a document"
+      : sending                      ? "Sends one of this computer's windows to another"
+      : receiving                    ? "Shows a window from another computer"
+      : isStream                     ? "A stream from or to another computer at home"
+                                     : "A test pattern");
   ImGui::Spacing();
-  PanelPreview(panel);
-  ImGui::Spacing();
+  if (!isStream || receiving) {
+    PanelPreview(panel);// a sending panel has nothing in VR here
+    ImGui::Spacing();
+  }
   ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.62f);
 
   // Text fields apply when you leave them
@@ -1066,9 +1086,17 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
       changed = true;
     }
   };
-  textField("Name", mName);
+  const bool chosen = !isStream || StreamRoleSection(panel, changed);
+  if (!sending && chosen) {
+    textField("Name", mName);// a sending panel takes the receiving side's
+  }
+  if (receiving) {
+    StreamLinkSection(panel);
+  } else if (sending) {
+    StreamSendingSection(panel, changed);
+  }
 
-  if (isWindow) {
+  if (isWindow || sending) {
     ImGui::SeparatorText("Which window");
     textField("Program", mExecutable);
     Help("The program's full path. Empty matches any program.");
@@ -1089,19 +1117,28 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
     Help(
       "\"Prefer this title\" finds the program's window even when its title changes (browser tabs, songs, "
       "channels), and uses the title only to choose between several of its windows.");
-    if (ImGui::Button("Use a different window...")) {
+    if (ImGui::Button(sending && panel.mWindow.mExecutablePath.empty() && panel.mWindow.mTitle.empty() ? "Choose the window..."
+                                                                                                      : "Use a different window...")) {
       OpenPicker(true);
+    }
+    if (sending) {
+      ImGui::TextDisabled("Its sound is sent too: the sound of its program only.");
+      StreamAddressSection(panel, changed);
     }
   } else if (isDocument) {
     DocumentSection(panel, changed);
-  } else {
+  } else if (!isStream) {
     ImGui::SeparatorText("Pattern");
     changed |= ImGui::Checkbox("Animated", &panel.mAnimated);
   }
+  // A sending panel, or one not set up yet, has only its window and Remove
+  const bool inVr = !isStream || receiving;
 
-  changed |= PlacementControls(panel, {});
+  if (inVr) {
+    changed |= PlacementControls(panel, {});
+  }
 
-  if (isWindow) {
+  if (isWindow || receiving) {
     ImGui::SeparatorText("Trim the edges");
     // In pixels of the window, so a trim stays on the title bar when the
     // window is resized; each edge can go up to what the others leave
@@ -1133,56 +1170,70 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
     ImGui::EndDisabled();
   }
 
-  changed |= LookControls(panel, {});
-  ImGui::TextDisabled("Keybinds for this panel (show or hide, brighter, dimmer, tint) are on the Keybinds tab.");
+  if (inVr) {
+    changed |= LookControls(panel, {});
+    ImGui::TextDisabled("Keybinds for this panel (show or hide, brighter, dimmer, tint) are on the Keybinds tab.");
 
-  // Doc 05, doc 09 "Interaction"
-  ImGui::SeparatorText("Hands");
-  changed |= ImGui::Checkbox("Tap and drag with your finger", &panel.mTouch);
-  Help("Point with your index finger and touch the panel to click. Hold your finger on it to drag.");
-  changed |= ImGui::Checkbox("Scroll with two fingers", &panel.mScroll);
-  Help("Touch with your index and middle fingers out, then move them up or down.");
-  if (isWindow && (panel.mTouch || panel.mScroll)) {
-    // The helper's input mode, ready from capture start (HK-1)
-    if (const auto status = mAppHelper.InputStatusOf(panel.mID)) {
-      ImGui::TextDisabled("%s", status->mText.c_str());
-      if (status->mState == AppHelper::AppHelperService::State::Waiting) {
-        KeepPainting(15);// until the helper answers
-      }
-    } else {
-      ImGui::TextDisabled("%s", mPanels.Hands().mEnabled ? "Shows here once the window is captured."
-                                                         : "Hands are off (Hands tab).");
+    // Doc 05, doc 09 "Interaction"
+    ImGui::SeparatorText("Hands");
+    changed |= ImGui::Checkbox("Tap and drag with your finger", &panel.mTouch);
+    Help("Point with your index finger and touch the panel to click. Hold your finger on it to drag.");
+    changed |= ImGui::Checkbox("Scroll with two fingers", &panel.mScroll);
+    Help("Touch with your index and middle fingers out, then move them up or down.");
+    if (receiving && (panel.mTouch || panel.mScroll)) {
+      ImGui::TextDisabled("Touches go to the window on the other computer.");
     }
-  }
-
-  ImGui::SeparatorText("Updates");
-  int rate = static_cast<int>(std::lround(panel.mMaxUpdatesPerSecond));
-  const int maxRate = static_cast<int>(std::lround(mPanels.MaxUpdatesPerSecond()));
-  const auto fastest = std::format("Fastest ({} a second)", maxRate);
-  if (ImGui::SliderInt("Most updates a second", &rate, 0, std::max(maxRate, rate), rate == 0 ? fastest.c_str() : "%d a second",
-        Clamp)) {
-    panel.mMaxUpdatesPerSecond = rate;
-    changed = true;
-  }
-  Help("Lower is lighter on your PC. Panels only update when what they show changes.");
-  if (rate > maxRate) {
-    // PN-12: shown clamped, not silently changed
-    ImGui::TextDisabled("Capped at %d a second by the General tab's Performance setting.", maxRate);
-  }
-  if (isWindow) {
-    // CT-3, Q10 (ADR-031): on by default, with what the helper is doing
-    changed |= ImGui::Checkbox("Keep updating when covered", &panel.mKeepUpdatingWhenCovered);
-    Help(
-      "Browsers (Firefox, Edge, Chrome) and apps built like them (Discord, Spotify) stop drawing when another "
-      "window, like the game, covers them. This loads a small helper into that app so it keeps drawing. Untick it "
-      "if the app misbehaves.");
-    if (const auto status = mAppHelper.StatusOf(panel.mID)) {
-      ImGui::TextDisabled("%s", status->mText.c_str());
-      if (status->mState == AppHelper::AppHelperService::State::Waiting) {
-        KeepPainting(15);// until the helper answers
+    if (isWindow && (panel.mTouch || panel.mScroll)) {
+      // The helper's input mode, ready from capture start (HK-1)
+      if (const auto status = mAppHelper.InputStatusOf(panel.mID)) {
+        ImGui::TextDisabled("%s", status->mText.c_str());
+        if (status->mState == AppHelper::AppHelperService::State::Waiting) {
+          KeepPainting(15);// until the helper answers
+        }
+      } else {
+        ImGui::TextDisabled("%s", mPanels.Hands().mEnabled ? "Shows here once the window is captured."
+                                                           : "Hands are off (Hands tab).");
       }
-    } else {
-      ImGui::TextDisabled("%s", panel.mKeepUpdatingWhenCovered ? "Shows here once the window is captured." : "Off.");
+    }
+    if (receiving) {
+      StreamSoundSection(panel, changed);
+    }
+
+    ImGui::SeparatorText("Updates");
+    int rate = static_cast<int>(std::lround(panel.mMaxUpdatesPerSecond));
+    const int maxRate = static_cast<int>(std::lround(mPanels.MaxUpdatesPerSecond()));
+    const auto fastest = std::format("Fastest ({} a second)", maxRate);
+    if (ImGui::SliderInt("Most updates a second", &rate, 0, std::max(maxRate, rate), rate == 0 ? fastest.c_str() : "%d a second",
+          Clamp)) {
+      panel.mMaxUpdatesPerSecond = rate;
+      changed = true;
+    }
+    Help("Lower is lighter on your PC. Panels only update when what they show changes.");
+    if (rate > maxRate) {
+      // PN-12: shown clamped, not silently changed
+      ImGui::TextDisabled("Capped at %d a second by the General tab's Performance setting.", maxRate);
+    }
+    if (receiving) {
+      ImGui::TextDisabled("The other computer sends at most this many pictures a second.");
+    }
+    if (isWindow) {
+      // CT-3, Q10 (ADR-031): on by default, with what the helper is doing
+      changed |= ImGui::Checkbox("Keep updating when covered", &panel.mKeepUpdatingWhenCovered);
+      Help(
+        "Browsers (Firefox, Edge, Chrome) and apps built like them (Discord, Spotify) stop drawing when another "
+        "window, like the game, covers them. This loads a small helper into that app so it keeps drawing. Untick it "
+        "if the app misbehaves.");
+      if (const auto status = mAppHelper.StatusOf(panel.mID)) {
+        ImGui::TextDisabled("%s", status->mText.c_str());
+        if (status->mState == AppHelper::AppHelperService::State::Waiting) {
+          KeepPainting(15);// until the helper answers
+        }
+      } else {
+        ImGui::TextDisabled("%s", panel.mKeepUpdatingWhenCovered ? "Shows here once the window is captured." : "Off.");
+      }
+    }
+    if (receiving) {
+      StreamTuningSection(panel, changed);
     }
   }
   ImGui::PopItemWidth();
@@ -1194,10 +1245,17 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
     ImGui::OpenPopup("Remove panel");
   }
   if (ImGui::BeginPopupModal("Remove panel", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-    ImGui::Text("Remove \"%s\"?", Utf8(panel.mName).c_str());
+    ImGui::Text("Remove \"%s\"?", Utf8(heading).c_str());
     ImGui::TextDisabled("Its placement and settings are deleted.");
+    if (isStream && !panel.mStream.mLink.empty()) {
+      // ADR-053: the link ends; the other side keeps its panel to link again
+      ImGui::TextDisabled("The link ends. The other computer keeps its panel, so it can be linked again.");
+    }
     ImGui::Spacing();
     if (ImGui::Button("Remove")) {
+      if (isStream && mStreams) {
+        mStreams->Unlink(panel.mID);
+      }
       mPanels.Remove(panel.mID, false);
       mFieldsFor = 0;
       mFieldsEdited = false;
@@ -1222,16 +1280,20 @@ void SettingsWindow::LoadTextFields(const PanelDefinition& panel) {
   Fill(mExecutable, panel.mWindow.mExecutablePath);
   Fill(mClass, panel.mWindow.mClassName);
   Fill(mTitle, panel.mWindow.mTitle);
+  Fill(mStreamAddress, panel.mStream.mAddress);
   mFieldsFor = panel.mID;
   mFieldsEdited = false;
 }
 
 void SettingsWindow::ApplyTextFields(PanelDefinition& panel) const {
   panel.mName = StringUtil::Widen(mName.data());
-  if (panel.mKind == PanelKind::Window) {
+  if (panel.mKind == PanelKind::Window || IsSendingStream(panel)) {
     panel.mWindow.mExecutablePath = StringUtil::Widen(mExecutable.data());
     panel.mWindow.mClassName = StringUtil::Widen(mClass.data());
     panel.mWindow.mTitle = StringUtil::Widen(mTitle.data());
+  }
+  if (IsSendingStream(panel)) {
+    panel.mStream.mAddress = StringUtil::Widen(mStreamAddress.data());
   }
 }
 
@@ -1534,7 +1596,7 @@ void SettingsWindow::Pick(const WindowUtil::WindowInfo& window) {
   }
   CommitTextFields();
   auto panel = mPanels.Find(mSelected);
-  if (!panel || panel->mKind != PanelKind::Window) {
+  if (!panel || (panel->mKind != PanelKind::Window && !IsSendingStream(*panel))) {
     return;// DU-2: gone while the picker was open
   }
   panel->mWindow = WindowMatch::FromWindow(window);

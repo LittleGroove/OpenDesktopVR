@@ -25,15 +25,15 @@ std::string PanelName(const PanelManager& panels, uint64_t panelID) {
 
 }// namespace
 
-KeybindService::KeybindService(HINSTANCE instance, PanelManager& panels)
-  : mInstance(instance),
-    mPanels(panels),
-    mInput([this](const Keybinds::Action& action) {
+KeybindService::KeybindService(HINSTANCE instance, PanelManager& panels, bool listen) : mInstance(instance), mPanels(panels) {
+  if (listen) {
+    mInput = std::make_unique<Keybinds::InputThread>([this](const Keybinds::Action& action) {
       // On the input thread: hand off to the UI thread, never wait
       if (const HWND window = mWindow.load()) {
         PostMessageW(window, FiredMessage, static_cast<WPARAM>(action.mKind), static_cast<LPARAM>(action.mPanelID));
       }
-    }) {
+    });
+  }
   WNDCLASSEXW windowClass {sizeof(windowClass)};
   windowClass.lpfnWndProc = &CrashHandler::GuardedProcedure<&KeybindService::WindowProc>;
   windowClass.hInstance = instance;
@@ -69,7 +69,9 @@ void KeybindService::Rebuild() {
       add(panel.mKeybinds[i], {Keybinds::PanelActions[i], panel.mID});
     }
   }
-  mInput.SetBindings(std::move(bindings));
+  if (mInput) {
+    mInput->SetBindings(std::move(bindings));
+  }
 }
 
 std::optional<Keybinds::Action> KeybindService::UsedBy(const Keybinds::Binding& binding, const Keybinds::Action& except) const {

@@ -188,6 +188,21 @@ long AddRules(const std::filesystem::path& program, uint16_t port) noexcept {
   }
 }
 
+bool AnyRule() noexcept {
+  try {
+    const auto rules = Rules();
+    for (const auto* name: {TcpRuleName, UdpRuleName}) {
+      winrt::com_ptr<INetFwRule> rule;
+      if (SUCCEEDED(rules->Item(Bstr(name).Get(), rule.put())) && rule) {
+        return true;
+      }
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 long RemoveRules() noexcept {
   try {
     const auto rules = Rules();

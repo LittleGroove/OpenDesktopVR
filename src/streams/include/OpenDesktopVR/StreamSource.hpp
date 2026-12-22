@@ -26,9 +26,12 @@ namespace OpenDesktopVR::Streams {
 
 class StreamSource final : public Render::ContentSource {
  public:
-  // `describe`: the panel's state for the card, from the stream service (any thread)
-  StreamSource(Render::GpuDevice& gpu, std::shared_ptr<StreamReceiver> receiver, std::function<std::wstring()> describe,
-    Render::MarkDirty markDirty);
+  // `receiver`: the panel's receiver from the stream service, asked again
+  // each second (the panel may reach the renderer before the service makes
+  // it, and a new link makes a new one). `describe`: the panel's state for
+  // the card (any thread).
+  using ReceiverGetter = std::function<std::shared_ptr<StreamReceiver>()>;
+  StreamSource(Render::GpuDevice& gpu, ReceiverGetter receiver, std::function<std::wstring()> describe, Render::MarkDirty markDirty);
   ~StreamSource() override;
 
   Render::PixelSize Size() const override;
@@ -42,8 +45,11 @@ class StreamSource final : public Render::ContentSource {
 
  private:
   void DrawCard(ID2D1DeviceContext2* context, Render::PixelSize size, const std::wstring& text);
+  // Takes the service's receiver for the panel if it's another one
+  void FollowReceiver();
 
   Render::GpuDevice& mGpu;
+  ReceiverGetter mGetReceiver;
   std::shared_ptr<StreamReceiver> mReceiver;
   std::function<std::wstring()> mDescribe;
   Render::MarkDirty mMarkDirty;

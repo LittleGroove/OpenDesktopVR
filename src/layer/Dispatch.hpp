@@ -38,18 +38,26 @@ namespace OpenDesktopVR::Layer {
   X(xrDestroyHandTrackerEXT) \
   X(xrLocateHandJointsEXT)
 
+// XR_KHR_win32_convert_performance_counter_time, when enabled on the instance
+#define ODVR_NEXT_TIME_FUNCTIONS(X) X(xrConvertTimeToWin32PerformanceCounterKHR)
+
 struct NextFunctions {
   PFN_xrGetInstanceProcAddr xrGetInstanceProcAddr {nullptr};
 #define ODVR_DECLARE(name) PFN_##name name {nullptr};
   ODVR_NEXT_CORE_FUNCTIONS(ODVR_DECLARE)
   ODVR_NEXT_OPTIONAL_FUNCTIONS(ODVR_DECLARE)
   ODVR_NEXT_HAND_FUNCTIONS(ODVR_DECLARE)
+  ODVR_NEXT_TIME_FUNCTIONS(ODVR_DECLARE)
 #undef ODVR_DECLARE
 
   bool mHasCore {false};
   bool mHasHandTracking {false};
 
-  void Load(XrInstance instance, PFN_xrGetInstanceProcAddr next, bool handTrackingEnabled) noexcept {
+  void Load(
+    XrInstance instance,
+    PFN_xrGetInstanceProcAddr next,
+    bool handTrackingEnabled,
+    bool timeConversionEnabled = false) noexcept {
     xrGetInstanceProcAddr = next;
     const auto load = [&](const char* name, auto& fn) {
       PFN_xrVoidFunction raw = nullptr;
@@ -71,6 +79,11 @@ struct NextFunctions {
 #define ODVR_LOAD_HAND(name) mHasHandTracking = load(#name, name) && mHasHandTracking;
       ODVR_NEXT_HAND_FUNCTIONS(ODVR_LOAD_HAND)
 #undef ODVR_LOAD_HAND
+    }
+    if (timeConversionEnabled) {
+#define ODVR_LOAD_TIME(name) load(#name, name);
+      ODVR_NEXT_TIME_FUNCTIONS(ODVR_LOAD_TIME)
+#undef ODVR_LOAD_TIME
     }
   }
 };

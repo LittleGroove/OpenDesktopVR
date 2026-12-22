@@ -62,10 +62,17 @@ class QuickMenuHands final : public PointerSink {
 // reaches the menu. Pinches only come from documents.
 class PointerRouter final : public PointerSink {
  public:
-  PointerRouter(PointerSink& panels, PointerSink& menu, uint64_t menuID, PointerSink* documents = nullptr)
-    : mPanels(panels), mMenu(menu), mMenuID(menuID), mDocuments(documents) {
+  PointerRouter(PointerSink& panels, PointerSink& menu, uint64_t menuID, PointerSink* documents = nullptr, PointerSink* streams = nullptr)
+    : mPanels(panels), mMenu(menu), mMenuID(menuID), mDocuments(documents), mStreams(streams) {
   }
   void Pointer(const TouchPanel* panel, const HandInteraction::CursorUpdate& update) override {
+    // Streams (ADR-053) by panel, and by the last one touched: a stream
+    // panel that went away still gets its release
+    if (mStreams && ((panel && panel->mStream) || (mStreamPanel != 0 && update.mPanelID == mStreamPanel))) {
+      mStreamPanel = update.mState == HandInteraction::TouchState::NotNear ? 0 : update.mPanelID;
+      mStreams->Pointer(panel, update);
+      return;
+    }
     if (update.mPanelID == mMenuID) {
       mMenu.Pointer(panel, update);
     } else if (mDocuments && panel && panel->mDocument) {
@@ -85,6 +92,8 @@ class PointerRouter final : public PointerSink {
   PointerSink& mMenu;
   uint64_t mMenuID;
   PointerSink* mDocuments;
+  PointerSink* mStreams;
+  uint64_t mStreamPanel {0};
 };
 
 }// namespace OpenDesktopVR::Host

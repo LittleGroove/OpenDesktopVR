@@ -27,6 +27,7 @@
 #include <OpenDesktopVR/Payload.hpp>
 #include <OpenDesktopVR/ProcessUtil.hpp>
 #include <OpenDesktopVR/Product.hpp>
+#include <OpenDesktopVR/StreamKeys.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 #include <OpenDesktopVR/ThreadUtil.hpp>
 #include <OpenDesktopVR/Version.hpp>
@@ -34,6 +35,7 @@
 #include <Windows.h>
 
 #include <CommCtrl.h>
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <atomic>
@@ -485,6 +487,21 @@ int Uninstall(const Options& options, const fs::path& self) {
     work.Say(L"Removing its in-game part...", 20);
     const int unregistered = Registration::Unregister(LayerLocation(layout));
     Log::Info("Setup: {} layer entries removed", unregistered);
+    if (!layout.mTest) {
+      // Streams' firewall rule (ADR-053, SM-8), if one was added: removed by
+      // the program itself as administrator (Windows asks). Never in tests.
+      const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+      const bool rule = Streams::Firewall::AnyRule();
+      if (com) {
+        CoUninitialize();
+      }
+      const auto host = folder / Install::HostFileName;
+      if (rule && fs::exists(host)) {
+        work.Say(L"Removing its firewall rule (Windows asks)...", 30);
+        const auto code = Streams::Firewall::RunElevated(host, L"--remove-streams-rule");
+        Log::Info("Setup: the streams firewall rule {}", code ? (*code == 0 ? "is removed" : "couldn't be removed") : "was left (declined)");
+      }
+    }
     work.Say(L"Removing its files...", 40);
     auto removed = Install::RemoveFiles(folder);
     // Apps let go of the helper shortly after the host has gone
