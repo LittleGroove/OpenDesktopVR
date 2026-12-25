@@ -9,6 +9,7 @@
 
 #include <OpenDesktopVR/FileUtil.hpp>
 #include <OpenDesktopVR/Log.hpp>
+#include <OpenDesktopVR/StreamNet.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 
 #include <Windows.h>
@@ -87,7 +88,7 @@ bool RuleMatches(INetFwRules* rules, const wchar_t* name, const std::filesystem:
   const auto ports = Read(text);
   VARIANT_BOOL enabled = VARIANT_FALSE;
   rule->get_Enabled(&enabled);
-  return enabled == VARIANT_TRUE && StringUtil::EqualsIgnoreCase(application, program.wstring()) && ports == std::to_wstring(port);
+  return enabled == VARIANT_TRUE && StringUtil::EqualsIgnoreCase(application, program.wstring()) && ports == PortRangeText(port);
 }
 
 }// namespace
@@ -171,7 +172,7 @@ long AddRules(const std::filesystem::path& program, uint16_t port) noexcept {
         Bstr(L"Lets another computer of yours on your home network stream a window to Open Desktop VR (Add a stream...).").Get()));
       winrt::check_hresult(rule->put_ApplicationName(Bstr(program.wstring()).Get()));
       winrt::check_hresult(rule->put_Protocol(protocol));
-      winrt::check_hresult(rule->put_LocalPorts(Bstr(std::to_wstring(port)).Get()));
+      winrt::check_hresult(rule->put_LocalPorts(Bstr(PortRangeText(port)).Get()));
       winrt::check_hresult(rule->put_Direction(NET_FW_RULE_DIR_IN));
       winrt::check_hresult(rule->put_Action(NET_FW_ACTION_ALLOW));
       winrt::check_hresult(rule->put_Profiles(NET_FW_PROFILE2_PRIVATE));

@@ -171,7 +171,7 @@ ReceiverSettings StreamService::ReceiverSettingsFor(const PanelDefinition& panel
   return settings;
 }
 
-void StreamService::SetPanels(const std::vector<PanelDefinition>& panels) {
+void StreamService::SetPanels(const std::vector<PanelDefinition>& panels, const std::vector<PanelDefinition>& elsewhere) {
   if (!mKey) {
     return;
   }
@@ -189,6 +189,17 @@ void StreamService::SetPanels(const std::vector<PanelDefinition>& panels) {
       }
     }
     mPanels = active;
+    // Receiving links that aren't on now: turned off here, or in a profile
+    // that isn't showing (ADR-054)
+    mKnownLinks.clear();
+    const auto remember = [&](const PanelDefinition& panel) {
+      if (panel.mKind == PanelKind::Stream && IsReceivingStream(panel) && Linked(panel) && !active.contains(panel.mID)) {
+        mKnownLinks[{panel.mStream.mLink, panel.mStream.mPeerKey}] = panel.mName;
+      }
+    };
+    std::ranges::for_each(panels, remember);
+    std::ranges::for_each(elsewhere, remember);
+    anyReceiving = !mKnownLinks.empty();
     for (auto it = mSenders.begin(); it != mSenders.end();) {
       const auto panel = active.find(it->first);
       // A new link (linked again) needs a new sender
@@ -314,52 +325,47 @@ std::optional<PanelDefinition> StreamService::PanelLocked(uint64_t panel) const 
 
 void StreamService::StartListening() {
   std::scoped_lock lock(mListenMutex);
-  if (mListener.Valid() || !mKey) {
+  if (mListenThread.joinable() || !mKey) {
     return;
-  }
-  in_addr any {};
-  if (mOptions.mTestInstance) {
-    any = Loopback();
-  }
-  int error = 0;
-  mListener = Streams::Listen(any, mOptions.mPort, error);
-  if (!mListener.Valid()) {
-    Log::Warning("Streams: can't wait for sending computers on port {}: {}", mOptions.mPort, SocketErrorText(error));
-    return;
-  }
-  mDiscovery = std::make_unique<DiscoveryResponder>(any, mOptions.mPort, [this] {
-    DiscoveryInfo info;
-    info.mFingerprint = Crypto::Fingerprint(mKey->mPublic);
-    info.mPairingOpen = mDesk.IsOpen();
-    info.mTcpPort = mOptions.mPort;
-    return info;
-  }, mOptions.mTestInstance);
-  if (!mDiscovery->Running()) {
-    Log::Warning("Streams: discovery couldn't start ({}); sending computers need this PC's address", mDiscovery->Error());
   }
   mListenStop = false;
   mListenThread = std::thread([this] {
     ThreadUtil::SetCurrentThreadName(L"Stream listen");
     ThreadUtil::CatchAll("stream listen", [this] { Listen(); });
+    mListenPort = 0;
   });
-  Log::Info("Streams: waiting for sending computers on port {}", mOptions.mPort);
 }
 
 void StreamService::StopListening() {
   std::scoped_lock lock(mListenMutex);
-  if (!mListener.Valid() && !mListenThread.joinable()) {
+  if (!mListenThread.joinable()) {
     return;
   }
   mListenStop = true;
-  mListener.Close();
-  if (mListenThread.joinable()) {
-    mListenThread.join();
-  }
-  mDiscovery.reset();
+  mListenThread.join();
+  SetListenProblem({});
   Log::Info("Streams: stopped waiting for sending computers");
 }
 
-void StreamService::Listen() {
+std::wstring StreamService::ListenProblem() const {
+  std::scoped_lock lock(mProblemMutex);
+  return mListenProblem;
+}
+
+void StreamService::SetListenProblem(std::wstring problem) {
+  {
+    std::scoped_lock lock(mProblemMutex);
+    if (problem == mListenProblem) {
+      return;
+    }
+    mListenProblem = std::move(problem);
+  }
+  if (mOptions.mNotifyUi) {
+    mOptions.mNotifyUi();
+  }
+}
+
+AcceptHandlers StreamService::Handlers() {
   AcceptHandlers handlers;
   handlers.mDecide = [this](const Key32& caller, const SessionHello& hello) {
     SessionReply reply;
@@ -372,8 +378,14 @@ void StreamService::Listen() {
       if (IsReceivingStream(panel) && !panel.mStream.mUnlinked && panel.mStream.mLink == link && panel.mStream.mPeerKey == key) {
         reply.mStatus = SessionStatus::Ok;
         reply.mPanel = panel.mName;
-        break;
+        return reply;
       }
+    }
+    // Kept, but not on now: never "unlinked", which would end the link on
+    // the other side for good (ADR-054)
+    if (const auto known = mKnownLinks.find({link, key}); known != mKnownLinks.end()) {
+      reply.mStatus = SessionStatus::Inactive;
+      reply.mPanel = known->second;
     }
     return reply;
   };
@@ -432,23 +444,140 @@ void StreamService::Listen() {
     });
     return mine;
   };
+  return handlers;
+}
+
+// The listening thread: the first free of the ten ports for TCP, then for
+// UDP discovery (the same number if it can), tried again every few seconds
+// while they can't be had; then connections, each on a thread of its own
+void StreamService::Listen() {
+  const auto handlers = Handlers();
+  in_addr any {};
+  if (mOptions.mTestInstance) {
+    any = Loopback();
+  }
+  const auto range = StringUtil::Narrow(PortRangeText(mOptions.mPort));
+  constexpr auto RetryEvery = std::chrono::seconds(5);
+  Socket listener;
+  std::unique_ptr<DiscoveryResponder> discovery;
+  auto nextListen = std::chrono::steady_clock::now();
+  auto nextDiscovery = nextListen;
+  auto lastProblemLog = std::chrono::steady_clock::time_point {};
+  auto lastCrowdLog = std::chrono::steady_clock::time_point {};
+  int failedLooks = 0;
+  int selectErrors = 0;
   std::vector<std::thread> connections;
+  const auto problem = [&](std::wstring text, const std::string& log) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastProblemLog >= std::chrono::minutes(1)) {
+      lastProblemLog = now;
+      Log::Warning("Streams: {}; trying again every {} s", log, RetryEvery.count());
+    }
+    SetListenProblem(std::move(text));
+  };
   while (!mListenStop) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!listener.Valid() && now >= nextListen) {
+      nextListen = now + RetryEvery;
+      std::wstring firstUser;
+      int firstError = 0;
+      for (uint16_t i = 0; i < PortCount && !listener.Valid(); ++i) {
+        const auto port = static_cast<uint16_t>(mOptions.mPort + i);
+        int error = 0;
+        listener = Streams::Listen(any, port, error);
+        if (listener.Valid()) {
+          mListenPort = port;
+          Log::Info("Streams: waiting for sending computers on port {}{}", port,
+            i == 0 ? std::string {}
+                   : std::format(" ({} was taken, {}: {})", mOptions.mPort,
+                       firstUser.empty() ? std::string {"by another program"} : "by " + StringUtil::Narrow(firstUser),
+                       SocketErrorText(firstError)));
+          if (failedLooks > 0) {
+            Log::Info("Streams: a port was free after {} tries", failedLooks + 1);
+          }
+        } else if (i == 0) {
+          firstError = error;
+          firstUser = PortUser(port, true, error);
+        }
+      }
+      if (!listener.Valid()) {
+        ++failedLooks;
+        const auto who = firstUser.empty() ? std::wstring(L"by another program") : L"by " + firstUser;
+        problem(std::format(L"Sending computers can't reach this PC: its streams ports ({}) are all in use, {} {}. It keeps trying.",
+                  PortRangeText(mOptions.mPort), mOptions.mPort, who),
+          std::format("can't wait for sending computers: ports {} are all in use ({}: {}, {})", range, mOptions.mPort,
+            SocketErrorText(firstError), StringUtil::Narrow(who)));
+        continue;
+      }
+      failedLooks = 0;
+      nextDiscovery = now;
+      SetListenProblem({});
+    }
+    if (!listener.Valid()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
+    if ((!discovery || !discovery->Running()) && now >= nextDiscovery) {
+      nextDiscovery = now + RetryEvery;
+      discovery.reset();
+      const uint16_t tcpPort = mListenPort.load();
+      std::vector<uint16_t> order {tcpPort};
+      for (uint16_t i = 0; i < PortCount; ++i) {
+        if (const auto port = static_cast<uint16_t>(mOptions.mPort + i); port != tcpPort) {
+          order.push_back(port);
+        }
+      }
+      for (const auto port: order) {
+        auto responder = std::make_unique<DiscoveryResponder>(any, port, [this, tcpPort] {
+          DiscoveryInfo info;
+          info.mFingerprint = Crypto::Fingerprint(mKey->mPublic);
+          info.mPairingOpen = mDesk.IsOpen();
+          info.mTcpPort = tcpPort;
+          return info;
+        }, mOptions.mTestInstance);
+        if (responder->Running()) {
+          if (port != tcpPort) {
+            Log::Info("Streams: answering searches on UDP port {} ({} is in use)", port, tcpPort);
+          }
+          discovery = std::move(responder);
+          SetListenProblem({});
+          break;
+        }
+      }
+      if (!discovery) {
+        const auto who = PortUser(tcpPort, false, 0);
+        problem(std::format(L"Sending computers can't find this PC by searching: its streams ports ({}) are all in use for UDP{}. "
+                            L"Ones linked before still try its last address. It keeps trying.",
+                  PortRangeText(mOptions.mPort), who.empty() ? L"" : L", " + std::to_wstring(tcpPort) + L" by " + who),
+          std::format("discovery couldn't start: UDP ports {} are all in use{}", range,
+            who.empty() ? std::string {} : std::format(" ({} by {})", tcpPort, StringUtil::Narrow(who))));
+      }
+    }
     fd_set readable;
     FD_ZERO(&readable);
-    const SOCKET listener = mListener.Get();
-    if (listener == INVALID_SOCKET) {
-      break;
-    }
-    FD_SET(listener, &readable);
+    FD_SET(listener.Get(), &readable);
     timeval tick {0, 200'000};
     const int ready = select(0, &readable, nullptr, nullptr, &tick);
-    if (ready <= 0) {
+    if (ready == SOCKET_ERROR) {
+      // Never a spin; a listener that keeps failing is made again
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      if (++selectErrors >= 10) {
+        Log::Warning("Streams: waiting for connections failed ({}); listening again", SocketErrorText(WSAGetLastError()));
+        selectErrors = 0;
+        listener.Close();
+        discovery.reset();
+        mListenPort = 0;
+        nextListen = std::chrono::steady_clock::now();
+      }
+      continue;
+    }
+    selectErrors = 0;
+    if (ready == 0) {
       continue;
     }
     sockaddr_in from {};
     int fromSize = sizeof(from);
-    Socket connection {accept(listener, reinterpret_cast<sockaddr*>(&from), &fromSize)};
+    Socket connection {accept(listener.Get(), reinterpret_cast<sockaddr*>(&from), &fromSize)};
     if (!connection.Valid()) {
       continue;
     }
@@ -457,6 +586,10 @@ void StreamService::Listen() {
       continue;
     }
     if (mHandshakes >= MaxHandshakes) {
+      if (const auto at = std::chrono::steady_clock::now(); at - lastCrowdLog >= std::chrono::minutes(1)) {
+        lastCrowdLog = at;
+        Log::Info("Streams: {} connections were being set up at once; one more was closed", MaxHandshakes);
+      }
       continue;// closed at once: too many at a time
     }
     ++mHandshakes;
@@ -736,8 +869,12 @@ std::wstring StreamService::Describe(uint64_t panel) const {
   const auto& stream = definition->mStream;
   const auto peer = stream.mPeerName.empty() ? std::wstring(L"the other computer") : stream.mPeerName;
   if (IsReceivingStream(*definition)) {
+    const auto problem = ListenProblem();
     if (!Linked(*definition)) {
       std::wstring text = stream.mUnlinked ? L"Unlinked by " + peer + L".\n" : L"";
+      if (!problem.empty()) {
+        return text + problem;
+      }
       if (mDesk.IsLocked()) {
         return text + L"Too many wrong codes: wait a minute.";
       }
@@ -745,6 +882,9 @@ std::wstring StreamService::Describe(uint64_t panel) const {
         return text + L"To link, on the sending computer choose Add a stream..., Sending, and type " + CodeText(*code);
       }
       return text + L"Open this panel's page in Open Desktop VR's settings for a code to link it";
+    }
+    if (!problem.empty() && !(receiver && receiver->Connected())) {
+      return problem;
     }
     return receiver ? receiver->Describe() : L"Waiting for " + peer;
   }

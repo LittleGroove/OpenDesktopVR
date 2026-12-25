@@ -302,7 +302,7 @@ set_tests_properties(capture-host-test PROPERTIES TIMEOUT 120)
 odvr_test(streams-host-test NO_CTEST SOURCES streams-host-test.cpp DEPS odvr::streamlink odvr::settings odvr::core)
 add_dependencies(streams-host-test OpenDesktopVR click-target)
 add_test(NAME streams-host-test COMMAND streams-host-test $<TARGET_FILE:OpenDesktopVR> $<TARGET_FILE:click-target>)
-set_tests_properties(streams-host-test PROPERTIES TIMEOUT 120)
+set_tests_properties(streams-host-test PROPERTIES TIMEOUT 200)
 
 # Tests that need a real PC's desktop: they inject input into real windows,
 # need the foreground, open browsers, capture windows, or hold the program

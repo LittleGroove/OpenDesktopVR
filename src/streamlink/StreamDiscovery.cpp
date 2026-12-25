@@ -105,7 +105,12 @@ void DiscoveryResponder::Run() {
     FD_ZERO(&readable);
     FD_SET(mSocket.Get(), &readable);
     timeval tick {0, 200'000};
-    if (select(0, &readable, nullptr, nullptr, &tick) <= 0) {
+    const int ready = select(0, &readable, nullptr, nullptr, &tick);
+    if (ready == SOCKET_ERROR) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));// never a spin
+      continue;
+    }
+    if (ready == 0) {
       continue;
     }
     sockaddr_in from {};
@@ -132,7 +137,7 @@ void DiscoveryResponder::Run() {
   }
 }
 
-std::vector<DiscoveryReply> Discover(uint16_t udpPort, const std::string& fingerprint, int waitMs,
+std::vector<DiscoveryReply> Discover(uint16_t firstPort, const std::string& fingerprint, int waitMs,
   const std::vector<in_addr>& extraTargets, bool allowLoopback, bool broadcast) {
   std::vector<DiscoveryReply> replies;
   Socket s {socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)};
@@ -148,12 +153,15 @@ std::vector<DiscoveryReply> Discover(uint16_t udpPort, const std::string& finger
     return replies;
   }
   const auto ask = Make(AskKind, fingerprint.empty() ? WantPairing : WantKey, fingerprint, 0);
+  // Each of the ports a receiving PC may have (ADR-054)
   const auto sendTo = [&](const in_addr& address) {
-    sockaddr_in to {};
-    to.sin_family = AF_INET;
-    to.sin_port = htons(udpPort);
-    to.sin_addr = address;
-    sendto(s.Get(), reinterpret_cast<const char*>(ask.mBytes), sizeof(ask.mBytes), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    for (uint16_t i = 0; i < PortCount; ++i) {
+      sockaddr_in to {};
+      to.sin_family = AF_INET;
+      to.sin_port = htons(static_cast<uint16_t>(firstPort + i));
+      to.sin_addr = address;
+      sendto(s.Get(), reinterpret_cast<const char*>(ask.mBytes), sizeof(ask.mBytes), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    }
   };
   if (broadcast) {
     for (const auto& address: LocalAddresses()) {

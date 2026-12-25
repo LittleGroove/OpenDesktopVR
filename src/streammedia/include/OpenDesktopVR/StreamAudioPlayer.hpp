@@ -17,6 +17,11 @@
 // - It follows Windows' default output: a new default device (headphones
 //   plugged in, a headset's audio appearing) or a lost one reopens it, and
 //   the media clock carries on from where it was.
+// - A new run of the sending side's media (a new session, or its window's
+//   stream started again) counts its samples and times from zero again:
+//   NewRun drops the old timeline and buffers up afresh (SM-17). Without
+//   it, every new sample was "already played" and the sound never came
+//   back after a reconnect (found 2026-12-25).
 #pragma once
 
 #include <Windows.h>
@@ -62,8 +67,12 @@ class AudioPlayer {
   // 0 to 1; muted plays silence but keeps the clock running
   void SetVolume(float volume, bool muted) noexcept;
 
-  // From the network thread
-  void Push(int64_t pts, uint64_t firstSample, const int16_t* pcm, uint32_t frames);
+  // From the network thread. False if it was dropped: already played past.
+  bool Push(int64_t pts, uint64_t firstSample, const int16_t* pcm, uint32_t frames);
+  // The sending side's media starts again from zero (any thread; never
+  // waits on the device): what's queued and what Windows holds are the old
+  // run's and go; the buffer fills again before the sound plays
+  void NewRun();
   bool Playing() const noexcept {
     return mStarted;
   }
@@ -108,6 +117,7 @@ class AudioPlayer {
   void CloseDevice() noexcept;
   bool Reopen();
   void Fill(uint32_t frames);
+  void RestartRun();
   void Control();
   void Trim(double excessMs);
   bool ClockFrames(double& frames);
@@ -136,6 +146,7 @@ class AudioPlayer {
   uint64_t mQueuedFrames {0};
   uint64_t mNextSample {0};
   bool mHaveNext {false};
+  bool mRestartPending {false};// NewRun was asked: the sound thread restarts the device
   std::deque<Chunk> mHistory;
   uint64_t mWritten {0};
   std::atomic<bool> mStarted {false};

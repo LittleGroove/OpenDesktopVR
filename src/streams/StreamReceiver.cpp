@@ -158,10 +158,7 @@ void StreamReceiver::Attach(std::unique_ptr<SecureChannel> channel, std::wstring
     mPeerName = std::move(peerName);
     mPeerState.clear();
   }
-  {
-    std::scoped_lock lock(mEncodedMutex);
-    mWantKeyframe = true;
-  }
+  NewRun(nullptr);// the session's times start from zero
   mConnected = true;
   Log::Info("Streams: '{}' is streaming to panel {:016x}", StringUtil::Narrow(mPeerName), mPanel);
   Session* raw = session.get();
@@ -182,6 +179,8 @@ void StreamReceiver::Attach(std::unique_ptr<SecureChannel> channel, std::wstring
       raw->mStop = true;
     }
     raw->mWake.notify_all();
+    // The other side hears the end at once, not when its wait times out
+    raw->mChannel->Shutdown();
     std::scoped_lock lock(mSessionMutex);
     if (mSession.get() == raw) {
       mConnected = false;
@@ -218,6 +217,37 @@ void StreamReceiver::Attach(std::unique_ptr<SecureChannel> channel, std::wstring
     });
   });
   SendTuning();
+}
+
+void StreamReceiver::NewRun(const char* why) {
+  ++mRun;
+  {
+    std::scoped_lock lock(mEncodedMutex);
+    mDroppedBacklog += mEncoded.size();
+    mEncoded.clear();
+    mEncodedBytes = 0;
+    mWantKeyframe = true;
+  }
+  {
+    // Pictures decoded for the old run would wait for a time that never comes
+    std::scoped_lock lock(mSlotsMutex);
+    for (auto& slot: mSlots) {
+      if (slot.mState == Slot::State::Ready) {
+        slot.mState = Slot::State::Free;
+      }
+    }
+  }
+  mSlotFreed.notify_all();
+  if (mPlayerOpen) {
+    mPlayer.NewRun();
+  }
+  mAudioSeen = false;
+  mAudioEnd = 0;
+  mVideoSeen = false;
+  mVideoPts = 0;
+  if (why) {
+    Log::Info("Streams: panel {:016x}: {}; its sound and pictures start again", mPanel, why);
+  }
 }
 
 void StreamReceiver::Detach() {
@@ -322,6 +352,14 @@ void StreamReceiver::OnMessage(Session& session, uint8_t type, std::vector<uint8
       if (header.mFrames == 0 || header.mFrames > SampleRate || message.size() != sizeof(header) + header.mFrames * Channels * 2u) {
         return;// outside input (TH-9)
       }
+      // A second or more back: the sending side started again without
+      // saying (an older version)
+      const uint64_t end = header.mFirstSample + header.mFrames;
+      if (mAudioSeen && end + SampleRate < mAudioEnd) {
+        NewRun("the sending side's sound started again");
+      }
+      mAudioSeen = true;
+      mAudioEnd = std::max(mAudioEnd, end);
       if (!mPlayerOpen) {
         PlayerSettings settings;
         {
@@ -337,7 +375,9 @@ void StreamReceiver::OnMessage(Session& session, uint8_t type, std::vector<uint8
         ApplyVolume();
         Log::Info("Streams: sound on {}", StringUtil::Narrow(detail));
       }
-      mPlayer.Push(header.mPts, header.mFirstSample, reinterpret_cast<const int16_t*>(message.data() + sizeof(header)), header.mFrames);
+      if (!mPlayer.Push(header.mPts, header.mFirstSample, reinterpret_cast<const int16_t*>(message.data() + sizeof(header)), header.mFrames)) {
+        ++mSoundTooOld;
+      }
       return;
     }
     case MessageControl:
@@ -374,6 +414,12 @@ void StreamReceiver::OnControl(Session&, const std::vector<uint8_t>& message) {
     if (mHooks.mText && !mShutDown) {
       mHooks.mText(mPanel, text);
     }
+  } else if (type == "run") {
+    // Its window's stream starts again (the window came back, or the tuning
+    // changed); right after a new session it's that session's own run
+    if (mAudioSeen || mVideoSeen) {
+      NewRun("the sending side started its window's stream again");
+    }
   } else if (type == "unlink") {
     Log::Info("Streams: the sending side removed its panel; panel {:016x} is unlinked", mPanel);
     if (mHooks.mUnlinked && !mShutDown) {
@@ -394,9 +440,15 @@ void StreamReceiver::OnVideo(std::vector<uint8_t>& message) {
       || header.mContentHeight < 2 || content.right > header.mWidth || content.bottom > header.mHeight) {
     return;// outside input (TH-9)
   }
+  if (mVideoSeen && header.mPts + 20'000'000 < mVideoPts) {
+    NewRun("the sending side's pictures started again");
+  }
+  mVideoSeen = true;
+  mVideoPts = std::max(mVideoPts, header.mPts);
   ++mReceived;
   mReceivedBytes += message.size();
   Encoded encoded;
+  encoded.mRun = mRun.load();
   encoded.mPts = header.mPts;
   encoded.mKey = header.mKeyframe != 0;
   encoded.mWidth = header.mWidth;
@@ -515,6 +567,7 @@ bool StreamReceiver::EnsureDecoder(uint32_t width, uint32_t height) {
 
 void StreamReceiver::DecodeThread() {
   std::map<int64_t, RECT> contentByPts;
+  uint32_t decoderRun = 0;
   while (!mStop) {
     Encoded encoded;
     {
@@ -529,6 +582,13 @@ void StreamReceiver::DecodeThread() {
       if (mWantKeyframe && !encoded.mKey) {
         continue;// the decoder needs a keyframe to start from
       }
+    }
+    if (encoded.mRun != decoderRun) {
+      // A new run: a fresh decoder holds nothing of the old one
+      decoderRun = encoded.mRun;
+      contentByPts.clear();
+      std::scoped_lock lock(mSlotsMutex);
+      mDecoder.reset();
     }
     if (!EnsureDecoder(encoded.mWidth, encoded.mHeight)) {
       continue;
@@ -559,6 +619,7 @@ void StreamReceiver::DecodeThread() {
         }
         mDevice->context->CopySubresourceRegion(slot->mTexture.get(), 0, 0, 0, 0, picture, subresource, nullptr);
         slot->mPts = pts;
+        slot->mRun = encoded.mRun;
         const auto content = contentByPts.find(pts);
         slot->mContent = content != contentByPts.end() ? content->second : RECT {0, 0, static_cast<LONG>(mDecoderWidth), static_cast<LONG>(mDecoderHeight)};
         slot->mState = Slot::State::Ready;
@@ -743,6 +804,13 @@ void StreamReceiver::PresentThread() {
       // Chosen, converted and settled under the slots' lock: the decode
       // thread may make the slots anew for another picture size
       std::scoped_lock lock(mSlotsMutex);
+      const auto run = mRun.load();
+      for (auto& slot: mSlots) {
+        if (slot.mState == Slot::State::Ready && slot.mRun != run) {
+          slot.mState = Slot::State::Free;// decoded as a new run began
+          ++mDroppedBacklog;
+        }
+      }
       for (auto& slot: mSlots) {
         if (slot.mState == Slot::State::Ready && slot.mPts <= target && (!best || slot.mPts > best->mPts)) {
           best = &slot;
@@ -844,6 +912,9 @@ std::string StreamReceiver::StatsText() {
                           "their moment (median); keyframes asked {}",
     mReceived.exchange(0), mReceivedBytes.exchange(0) * 8.0 / 60.0 / 1e6, mDecoded.exchange(0), mPresented.exchange(0),
     mSkippedLate.exchange(0), mDroppedBacklog.exchange(0), Median(std::move(late)), mKeyRequests.exchange(0));
+  if (const auto old = mSoundTooOld.exchange(0); old > 0) {
+    text += std::format("; {} sound packets came after their time and were dropped", old);
+  }
   if (mPlayerOpen) {
     const auto a = mPlayer.TakeStats();
     text += std::format("; sound buffer {:.0f} ms (target {:.0f}{}), rate {:+.0f} ppm, underruns {}, gaps filled {:.0f} ms, clock check "

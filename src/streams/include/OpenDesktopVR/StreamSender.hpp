@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Robert McGough
 //
 // Streams (ADR-053, doc 16): the sending side of one stream panel. It finds
-// the receiving PC (an address chosen by hand, then discovery by its key,
-// then the last address that answered), opens a session and, while the
+// the receiving PC each time by asking the home network for its key (and,
+// after that, an address typed by hand and the last address that answered:
+// never instead of the search, ADR-054), opens a session and, while the
 // panel's window exists, streams its picture and its program's sound, and
 // plays the receiving side's input into it. A dropped link comes back by
-// itself, with backoff (SM-14).
+// itself (SM-14): it looks again within seconds, at once when this
+// computer's network changes, and every 5 s (15 s after ten minutes) until
+// the receiving PC answers.
 #pragma once
 
 #include <OpenDesktopVR/StreamLink.hpp>
@@ -14,6 +17,7 @@
 #include <OpenDesktopVR/WindowMatch.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -24,13 +28,18 @@
 
 namespace OpenDesktopVR::Streams {
 
+// How long to wait before looking again after `failures` looks in a row that
+// didn't link, the first `failingFor` ago (ADR-054). A look is a few small
+// packets on the home network.
+std::chrono::milliseconds RetryDelay(int failures, std::chrono::steady_clock::duration failingFor);
+
 struct SenderConfig {
   uint64_t mPanel {0};
   LinkId mLink {};
   Key32 mReceiverKey {};
   std::wstring mReceiverName;
   std::optional<Endpoint> mLastAddress;
-  std::optional<Endpoint> mAddress;// Fine tuning: chosen by hand
+  std::optional<Endpoint> mAddress;// Fine tuning: typed by hand, tried as well as the search
   WindowMatch::Rule mWindow;
   uint16_t mPort {DefaultPort};
   bool mAllowLoopback {false};// tests: this computer
@@ -75,9 +84,12 @@ class StreamSender {
  private:
   struct Media;
   void Run();
-  void RunSession(std::unique_ptr<SecureChannel> channel, const Endpoint& endpoint);
+  void RunSession(std::unique_ptr<SecureChannel> channel, const Endpoint& endpoint, const char* how);
   void SetState(std::wstring state);
   bool Wait(std::chrono::milliseconds time);
+  // Between looks: false once stopping; `networkChanged` if this computer's
+  // network changed meanwhile (it returns at once then)
+  bool WaitToLookAgain(std::chrono::milliseconds time, bool& networkChanged);
 
   Crypto::KeyPair mKey;
   std::wstring mMyName;

@@ -144,6 +144,10 @@ enum class SessionStatus {
   Unlinked,// the receiving PC has no such link with this computer (any more)
   Version, // another protocol version
   Refused, // anything else (busy, a failed handshake)
+  // The receiving PC keeps the link, but its panel isn't on now: in a
+  // profile that isn't showing, or turned off (ADR-054). Older sending
+  // sides take it as Refused, and try again.
+  Inactive,
 };
 std::string_view SessionStatusName(SessionStatus status) noexcept;
 struct SessionReply {

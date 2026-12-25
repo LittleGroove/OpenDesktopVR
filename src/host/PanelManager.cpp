@@ -260,6 +260,21 @@ std::vector<PanelManager::ProfileSummary> PanelManager::Profiles() const {
   return list;
 }
 
+std::vector<PanelDefinition> PanelManager::StreamPanelsElsewhere() const {
+  std::vector<PanelDefinition> panels;
+  for (const auto& profile: mProfiles.All()) {
+    if (profile.mID == mActiveProfile) {
+      continue;// its panels are Panels(), as edited
+    }
+    for (const auto& panel: profile.mPanels) {
+      if (panel.mKind == PanelKind::Stream) {
+        panels.push_back(panel);
+      }
+    }
+  }
+  return panels;
+}
+
 std::wstring PanelManager::ProfileName(std::string_view id) const {
   const auto* profile = mProfiles.Find(id);
   return profile ? profile->mName : std::wstring {L"?"};

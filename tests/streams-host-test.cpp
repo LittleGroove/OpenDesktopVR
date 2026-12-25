@@ -12,7 +12,11 @@
 // - the link's news reaches the sending copy's settings through its UI
 //   thread: the receiving panel's name, and the address that answered;
 // - the receiving copy's stream window (decided 2026-12-22) shows the
-//   stream, and a click in it lands on the sending side's real window.
+//   stream, and a click in it lands on the sending side's real window;
+// - the receiving copy starts again while another program holds its first
+//   port, as a receiving PC did after a restart (round 32, 2026-12-25): it
+//   listens on the next port, says who held the first, and the sending
+//   copy finds it again by itself (ADR-054, SM-14).
 // The service-level details (pairing, unlinking, sync numbers) are
 // streams-test's; this is the host's wiring.
 //
@@ -64,8 +68,18 @@ bool WaitFor(std::chrono::milliseconds limit, Done&& done) {
   return done();
 }
 
-bool Logged(const fs::path& data, const char* text) {
+bool Logged(const fs::path& data, const std::string& text) {
   return HostLog(data).find(text) != std::string::npos;
+}
+
+// How often a line is in the log: host.log runs on across starts
+std::size_t Count(const fs::path& data, const std::string& text) {
+  const auto log = HostLog(data);
+  std::size_t count = 0;
+  for (auto at = log.find(text); at != std::string::npos; at = log.find(text, at + 1)) {
+    ++count;
+  }
+  return count;
 }
 
 // The first panel's "stream" object in the data folder's profile
@@ -109,11 +123,11 @@ struct Target {
 
 struct Host {
   PROCESS_INFORMATION mInfo {};
-  bool Start(const fs::path& exe, const fs::path& data, const std::wstring& instance, uint16_t port, const wchar_t* extra) {
+  bool Start(const fs::path& exe, const fs::path& data, const std::wstring& instance, uint16_t port, const wchar_t* extra, int exitAfter) {
     SetEnvironmentVariableW(L"OPENDESKTOPVR_DATA_FOLDER", data.c_str());
     SetEnvironmentVariableW(L"OPENDESKTOPVR_INSTANCE", instance.c_str());
     SetEnvironmentVariableW(L"OPENDESKTOPVR_STREAMS_PORT", std::to_wstring(port).c_str());
-    std::wstring command = std::format(L"\"{}\" --no-register --exit-after 60{}", exe.wstring(), extra);
+    std::wstring command = std::format(L"\"{}\" --no-register --exit-after {}{}", exe.wstring(), exitAfter, extra);
     STARTUPINFOW startup {sizeof(startup)};
     return CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &mInfo) != FALSE;
   }
@@ -124,6 +138,9 @@ struct Host {
     const bool exited = WaitForSingleObject(mInfo.hProcess, ms) == WAIT_OBJECT_0;
     if (!exited) {
       TerminateProcess(mInfo.hProcess, 1);
+      // Gone for good (its ports and its single-instance lock let go) before
+      // anything starts again
+      WaitForSingleObject(mInfo.hProcess, 10'000);
     }
     CloseHandle(mInfo.hProcess);
     CloseHandle(mInfo.hThread);
@@ -258,13 +275,14 @@ int main(int argc, char** argv) {
       {"position", {0.0, 0.0, -0.7}}, {"widthMeters", 0.45}, {"enabled", true}});
 
   Target target {targetExe, fs::path {temp.Path()} / L"target.log"};
-  const auto port = static_cast<uint16_t>(52000 + GetCurrentProcessId() % 2000);
+  // Ten ports of its own, below Windows' dynamic range as the real ones are
+  const auto port = static_cast<uint16_t>(40000 + (GetCurrentProcessId() % 500) * 10);
   Host receiving;
   Host sending;
   const auto id = GetCurrentProcessId();
-  if (!Check(receiving.Start(exe, desk, std::format(L"streams-desk-{}", id), port, L" --warp --test-stream-window 241"),
+  if (!Check(receiving.Start(exe, desk, std::format(L"streams-desk-{}", id), port, L" --warp --test-stream-window 241", 60),
         "the receiving copy started")
-      || !Check(sending.Start(exe, laptop, std::format(L"streams-laptop-{}", id), port, L""), "the sending copy started")) {
+      || !Check(sending.Start(exe, laptop, std::format(L"streams-laptop-{}", id), port, L"", 100), "the sending copy started")) {
     return Finish();
   }
 
@@ -357,8 +375,29 @@ int main(int argc, char** argv) {
     Check(WaitFor(5s, [&] { return Logged(desk, "Stream window: 'Shows' closed"); }), "closed, on its own thread");
   });
 
-  Check(sending.Exited(65'000), "the sending copy exited by itself");
-  Check(receiving.Exited(15'000), "the receiving copy exited by itself");
+  Scenario("The receiving copy starts again with its first port taken: the link comes back by itself (ADR-054, SM-14)", [&] {
+    const auto linked = Count(laptop, "Streams: linked to 'Test desk'");
+    const auto took = Count(desk, "is streaming to panel 00000000000000f1");
+    const auto decoding = Count(desk, "Streams: decoding ");
+    receiving.Exited(0);// ended at once, as a crash or a power cut would
+    // Another program got the first port meanwhile
+    Streams::Winsock winsock;
+    int error = 0;
+    auto held = Streams::Listen(Streams::Loopback(), port, error);
+    Check(held.Valid(), "something else holds the first port");
+    if (!Check(receiving.Start(exe, desk, std::format(L"streams-desk-{}", id), port, L" --warp", 40), "the receiving copy started again")) {
+      return;
+    }
+    Check(WaitFor(15s, [&] { return Logged(desk, std::format("waiting for sending computers on port {} (", port + 1)); }),
+      "it listens on the next port");
+    Check(Logged(desk, "streams-host-test.exe (process "), "and its log names the program holding the first");
+    Check(WaitFor(30s, [&] { return Count(laptop, "Streams: linked to 'Test desk'") > linked; }), "the sending copy found it again by itself");
+    Check(WaitFor(15s, [&] { return Count(desk, "is streaming to panel 00000000000000f1") > took; }), "the receiving copy took the session");
+    Check(WaitFor(15s, [&] { return Count(desk, "Streams: decoding ") > decoding; }), "and decodes its pictures again");
+  });
+
+  Check(sending.Exited(105'000), "the sending copy exited by itself");
+  Check(receiving.Exited(45'000), "the receiving copy exited by itself");
   PrintStreamLines("The sending copy's log", laptop);
   PrintStreamLines("The receiving copy's log", desk);
   if (Testing::gFailures > 0) {

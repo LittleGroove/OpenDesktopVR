@@ -140,6 +140,8 @@ std::string_view SessionStatusName(SessionStatus status) noexcept {
       return "another version";
     case SessionStatus::Refused:
       return "refused";
+    case SessionStatus::Inactive:
+      return "its panel isn't on";
   }
   return "?";
 }
@@ -438,7 +440,11 @@ std::unique_ptr<SecureChannel> OpenSession(const Endpoint& endpoint, const Crypt
   }
   const auto json = Parse(opened);
   const auto status = Text(json, "status");
-  reply.mStatus = status == "ok" ? SessionStatus::Ok : status == "unlinked" ? SessionStatus::Unlinked : status == "version" ? SessionStatus::Version : SessionStatus::Refused;
+  reply.mStatus = status == "ok"   ? SessionStatus::Ok
+    : status == "unlinked"         ? SessionStatus::Unlinked
+    : status == "version"          ? SessionStatus::Version
+    : status == "inactive"         ? SessionStatus::Inactive
+                                   : SessionStatus::Refused;
   reply.mName = StringUtil::Widen(Text(json, "name"));
   reply.mPanel = StringUtil::Widen(Text(json, "panel"));
   if (reply.mStatus != SessionStatus::Ok) {
@@ -489,7 +495,11 @@ void AcceptConnection(Socket socket, const Crypto::KeyPair& mine, PairingDesk& d
   } else if (handlers.mDecide) {
     reply = handlers.mDecide(noise.RemoteStatic(), hello);
   }
-  const auto status = reply.mStatus == SessionStatus::Ok ? "ok" : reply.mStatus == SessionStatus::Unlinked ? "unlinked" : reply.mStatus == SessionStatus::Version ? "version" : "refused";
+  const auto status = reply.mStatus == SessionStatus::Ok ? "ok"
+    : reply.mStatus == SessionStatus::Unlinked           ? "unlinked"
+    : reply.mStatus == SessionStatus::Version            ? "version"
+    : reply.mStatus == SessionStatus::Inactive           ? "inactive"
+                                                         : "refused";
   const auto answer = Encode(Json {{"status", status}, {"name", StringUtil::Narrow(reply.mName)}, {"panel", StringUtil::Narrow(reply.mPanel)}});
   if (!SendRecord(socket.Get(), noise.WriteSecond(answer)) || reply.mStatus != SessionStatus::Ok || !handlers.mSession) {
     return;

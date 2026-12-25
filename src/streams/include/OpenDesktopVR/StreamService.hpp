@@ -42,7 +42,7 @@ class StreamService {
  public:
   struct Options {
     std::filesystem::path mKeyFile;// this computer's key (the data folder's streams-key.bin)
-    uint16_t mPort {DefaultPort};
+    uint16_t mPort {DefaultPort};// the first of the PortCount it may listen on (ADR-054)
     // Tests: this computer's loopback, no broadcasts, no firewall
     bool mTestInstance {false};
     bool mLogInput {false};  // tests: input reported, not sent
@@ -72,8 +72,12 @@ class StreamService {
     return mComputerName;
   }
 
-  // UI thread: the active profile's panels (all of them; streams are picked out)
-  void SetPanels(const std::vector<PanelDefinition>& panels);
+  // UI thread: the active profile's panels (all of them; streams are picked
+  // out), and the stream panels of the profiles that aren't showing. A link
+  // whose receiving panel isn't on (another profile, or turned off) is kept:
+  // its sending side hears "not on now" and waits, never "unlinked"
+  // (ADR-054), and this PC keeps listening for it.
+  void SetPanels(const std::vector<PanelDefinition>& panels, const std::vector<PanelDefinition>& elsewhere = {});
   // UI thread: whether a receiving panel shows now (PN-6); its sound may mute
   void SetShown(uint64_t panel, bool shown);
 
@@ -123,6 +127,14 @@ class StreamService {
   // A sending panel is streaming now (updates wait, SM-11)
   bool Streaming() const;
 
+  // Why sending computers can't reach this one now ("" when they can, or
+  // when it has nothing to receive): no free port, or no discovery
+  std::wstring ListenProblem() const;
+  // The TCP port it listens on (0: not listening)
+  uint16_t ListeningPort() const noexcept {
+    return mListenPort.load();
+  }
+
   // ---- The firewall rule (the only administrator step, SM-8)
   enum class Firewall { Unknown, Present, Missing, Asking, Refused };
   Firewall FirewallState() const;
@@ -138,6 +150,8 @@ class StreamService {
   void Retire(std::vector<std::unique_ptr<StreamSender>> senders);
   void StopListening();
   void Listen();
+  AcceptHandlers Handlers();
+  void SetListenProblem(std::wstring problem);
   void Queue(uint64_t panel, std::function<void(PanelDefinition&)> apply);
   SenderConfig SenderConfigFor(const PanelDefinition& panel) const;
   ReceiverSettings ReceiverSettingsFor(const PanelDefinition& panel) const;
@@ -151,19 +165,23 @@ class StreamService {
 
   mutable std::mutex mMutex;
   std::map<uint64_t, PanelDefinition> mPanels;// the active stream panels
+  // Receiving links kept but not on now: link and key -> the panel's name
+  std::map<std::pair<std::string, std::string>, std::wstring> mKnownLinks;
   std::map<uint64_t, std::unique_ptr<StreamSender>> mSenders;
   std::map<uint64_t, std::string> mSenderLinks;// the link each sender was made for
   std::map<uint64_t, std::shared_ptr<StreamReceiver>> mReceivers;
   std::map<uint64_t, std::shared_ptr<PairJob>> mPairJobs;
   std::vector<PanelUpdate> mUpdates;
 
-  // Listening (while a receiving panel exists)
+  // Listening (while a receiving link exists): the listening thread owns the
+  // sockets, and keeps trying for a free port (ADR-054)
   std::mutex mListenMutex;
-  Socket mListener;
-  std::unique_ptr<DiscoveryResponder> mDiscovery;
   std::thread mListenThread;
   std::atomic<bool> mListenStop {false};
   std::atomic<int> mHandshakes {0};
+  std::atomic<uint16_t> mListenPort {0};
+  mutable std::mutex mProblemMutex;
+  std::wstring mListenProblem;
 
   // Senders being let go of, off the UI thread
   struct Retiring {

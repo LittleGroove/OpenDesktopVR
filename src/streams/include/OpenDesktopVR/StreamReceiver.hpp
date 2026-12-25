@@ -12,6 +12,11 @@
 // - The sound plays through the audio player, the master clock (SM-2).
 // - Input from the hands and the keyboard goes back through a bounded queue
 //   on its own thread: moves merge, presses and keys never (SM-4).
+// - Each new session, and each time the sending side starts its window's
+//   stream again, is a new run whose times and samples start from zero:
+//   the sound's clock, the queued pictures and the decoder start afresh
+//   (SM-17). Older sending sides don't say so; a jump back in their times
+//   is taken as one.
 #pragma once
 
 #include <OpenDesktopVR/StreamAudioPlayer.hpp>
@@ -105,6 +110,10 @@ class StreamReceiver {
   bool Connected() const noexcept {
     return mConnected.load();
   }
+  // The sound plays now (its clock times the pictures)
+  bool SoundPlaying() const noexcept {
+    return mPlayerOpen.load() && mPlayer.Playing();
+  }
 
   // Input for the sending side (any thread; never waits)
   void Input(const InputEvent& event);
@@ -144,6 +153,7 @@ class StreamReceiver {
     winrt::com_ptr<ID3D11Texture2D> mTexture;// NV12, the encoded picture's size
     winrt::com_ptr<ID3D11VideoProcessorInputView> mView;
     int64_t mPts {0};
+    uint32_t mRun {0};
     RECT mContent {};
     enum class State { Free, Ready, Shown } mState {State::Free};
   };
@@ -152,6 +162,8 @@ class StreamReceiver {
   void OnMessage(Session& session, uint8_t type, std::vector<uint8_t>& message);
   void OnVideo(std::vector<uint8_t>& message);
   void OnControl(Session& session, const std::vector<uint8_t>& message);
+  // A new run: `why` is logged (nullptr: a new session, which logs itself)
+  void NewRun(const char* why);
   bool EnsureDecoder(uint32_t width, uint32_t height);
   bool EnsureShared(uint32_t width, uint32_t height);
   bool Present(Slot& slot);
@@ -178,6 +190,7 @@ class StreamReceiver {
     uint32_t mWidth {0};
     uint32_t mHeight {0};
     RECT mContent {};
+    uint32_t mRun {0};
   };
   std::deque<Encoded> mEncoded;
   std::size_t mEncodedBytes {0};
@@ -221,6 +234,13 @@ class StreamReceiver {
   std::wstring mPeerName;
   std::wstring mPeerState;// what the sending side says (waiting for its window)
   int64_t mStreamStart {0};
+  // The run (SM-17), and what this run has brought so far (the reading
+  // thread's; Attach's while no session reads)
+  std::atomic<uint32_t> mRun {0};
+  bool mAudioSeen {false};
+  uint64_t mAudioEnd {0};
+  bool mVideoSeen {false};
+  int64_t mVideoPts {0};
 
   std::atomic<bool> mStop {false};
   std::atomic<bool> mShutDown {false};
@@ -235,6 +255,7 @@ class StreamReceiver {
   std::atomic<uint64_t> mSkippedLate {0};
   std::atomic<uint64_t> mDroppedBacklog {0};
   std::atomic<uint64_t> mKeyRequests {0};
+  std::atomic<uint64_t> mSoundTooOld {0};
   std::vector<double> mLateMs;// how long after its moment each picture went up
   std::string mPeerStats;
 };

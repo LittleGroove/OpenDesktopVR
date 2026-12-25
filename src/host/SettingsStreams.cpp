@@ -148,9 +148,18 @@ void SettingsWindow::StreamLinkSection(const PanelDefinition& panel) {
     return;
   }
   StreamFirewall();
+  // No free port (ADR-054): said here, as nothing else would work
+  const auto problem = mStreams->ListenProblem();
+  if (!problem.empty()) {
+    ImGui::TextWrapped("%s", Utf8(problem).c_str());
+    ImGui::Spacing();
+    RepaintInASecond();
+  }
   if (StreamService::IsLinked(panel)) {
     ImGui::TextWrapped("Linked with %s.", Utf8(PeerName(panel)).c_str());
-    ImGui::TextDisabled("%s", Utf8(mStreams->Describe(panel.mID)).c_str());
+    if (problem.empty()) {
+      ImGui::TextDisabled("%s", Utf8(mStreams->Describe(panel.mID)).c_str());
+    }
     ImGui::TextDisabled("It reconnects by itself whenever both computers are on. Remove this panel to end the link.");
     return;
   }
@@ -290,8 +299,9 @@ void SettingsWindow::StreamAddressSection(PanelDefinition& panel, bool& changed)
     mFieldsEdited = false;
     changed = true;
   }
-  Help("Leave it empty: the other computer is found by itself on your home network. Fill it in only if it isn't "
-       "found, as an address like 192.168.1.20 (or 192.168.1.20:50160). It must be on your home network.");
+  Help("Leave it empty: the other computer is found by itself on your home network, wherever its address moves. An "
+       "address here, like 192.168.1.20, is tried as well, after that search: for a network the search doesn't get "
+       "through. It must be on your home network.");
   const auto& found = panel.mStream.mPeerAddress;
   ImGui::TextDisabled("%s", found.empty() ? "Not found yet." : std::format("Last found at {}.", found).c_str());
   ImGui::TextDisabled("The picture and sound settings are on the receiving computer's panel.");

@@ -9,7 +9,8 @@
 // logs or a debug bundle (SM-10).
 //
 // The firewall rule is the only thing streams need an administrator for
-// (SM-8): inbound TCP and UDP on the streams port, for this program only,
+// (SM-8): inbound TCP and UDP on the ten streams ports (ADR-054), for this
+// program only,
 // on the Private profile only, from the local subnet only. It's added and
 // removed by a separate run of this program, elevated for that one step.
 #pragma once
@@ -34,10 +35,11 @@ namespace Firewall {
 inline constexpr wchar_t TcpRuleName[] = L"Open Desktop VR streams (TCP)";
 inline constexpr wchar_t UdpRuleName[] = L"Open Desktop VR streams (UDP)";
 
-// Both rules exist, enabled, for this program and port. Needs no rights.
-bool RulesPresent(const std::filesystem::path& program, uint16_t port) noexcept;
+// Both rules exist, enabled, for this program and the ten ports from
+// `firstPort` (an older rule for one port doesn't count). Needs no rights.
+bool RulesPresent(const std::filesystem::path& program, uint16_t firstPort) noexcept;
 // Needs an administrator: adds the rules (replacing older ones)
-long AddRules(const std::filesystem::path& program, uint16_t port) noexcept;
+long AddRules(const std::filesystem::path& program, uint16_t firstPort) noexcept;
 // Needs an administrator: removes them; S_OK if there were none
 long RemoveRules() noexcept;
 // Either rule exists, for any program or port (uninstalling). Needs no rights.

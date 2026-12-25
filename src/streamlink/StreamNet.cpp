@@ -12,6 +12,8 @@
 #include <iphlpapi.h>
 
 #include <algorithm>
+#include <atomic>
+#include <filesystem>
 #include <format>
 #include <system_error>
 
@@ -43,6 +45,11 @@ Socket::~Socket() {
 void Socket::Shutdown() noexcept {
   if (mSocket != INVALID_SOCKET) {
     shutdown(mSocket, SD_BOTH);
+    // On Windows a read already waiting doesn't end with the shutdown: it
+    // waited out its timeout (15 s on a session) unless the other side
+    // closed too (found 2026-12-25). CancelIoEx ends any thread's waiting
+    // read or write on the socket; they fail, and their threads finish.
+    CancelIoEx(reinterpret_cast<HANDLE>(mSocket), nullptr);
   }
 }
 
@@ -318,6 +325,114 @@ std::string SocketErrorText(int error) {
     text.pop_back();
   }
   return std::format("{} ({})", text, error);
+}
+
+std::wstring PortRangeText(uint16_t first) {
+  return std::format(L"{}-{}", first, static_cast<unsigned>(first) + PortCount - 1);
+}
+
+namespace {
+
+// A process's file name, or its number when it can't be opened (a service
+// of another user's, or System)
+std::wstring ProcessText(DWORD process) {
+  std::wstring name;
+  if (const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process)) {
+    wchar_t path[MAX_PATH] {};
+    DWORD size = MAX_PATH;
+    if (QueryFullProcessImageNameW(handle, 0, path, &size)) {
+      name = std::filesystem::path(std::wstring(path, size)).filename().wstring();
+    }
+    CloseHandle(handle);
+  }
+  return name.empty() ? std::format(L"process {}", process) : std::format(L"{} (process {})", name, process);
+}
+
+// The owner of the first table row on `port`: TCP (listening or connected)
+// or UDP, IPv4 or IPv6. Written from Microsoft's IP Helper documentation
+// (GetExtendedTcpTable, GetExtendedUdpTable).
+std::optional<DWORD> PortOwner(uint16_t port, bool tcp, ULONG family) {
+  ULONG size = 0;
+  std::vector<uint8_t> buffer;
+  for (int tries = 0; tries < 4; ++tries) {
+    buffer.resize(size);
+    const DWORD status = tcp ? GetExtendedTcpTable(buffer.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
+                             : GetExtendedUdpTable(buffer.data(), &size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
+    if (status == NO_ERROR) {
+      break;
+    }
+    if (status != ERROR_INSUFFICIENT_BUFFER) {
+      return std::nullopt;
+    }
+  }
+  if (buffer.empty()) {
+    return std::nullopt;
+  }
+  // Closed connections winding down (TIME_WAIT) are listed under process 0;
+  // they don't hold the port against a new listener
+  const auto matches = [port](DWORD localPort, DWORD owner) { return owner != 0 && ntohs(static_cast<u_short>(localPort)) == port; };
+  if (tcp && family == AF_INET) {
+    const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+      if (matches(table->table[i].dwLocalPort, table->table[i].dwOwningPid)) {
+        return table->table[i].dwOwningPid;
+      }
+    }
+  } else if (tcp) {
+    const auto* table = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+      if (matches(table->table[i].dwLocalPort, table->table[i].dwOwningPid)) {
+        return table->table[i].dwOwningPid;
+      }
+    }
+  } else if (family == AF_INET) {
+    const auto* table = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+      if (matches(table->table[i].dwLocalPort, table->table[i].dwOwningPid)) {
+        return table->table[i].dwOwningPid;
+      }
+    }
+  } else {
+    const auto* table = reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+      if (matches(table->table[i].dwLocalPort, table->table[i].dwOwningPid)) {
+        return table->table[i].dwOwningPid;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::atomic<uint64_t> gNetworkChanges {0};
+
+void CALLBACK OnAddressChange(PVOID, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE type) {
+  if (type != MibInitialNotification) {
+    ++gNetworkChanges;
+  }
+}
+
+}// namespace
+
+std::wstring PortUser(uint16_t port, bool tcp, int bindError) {
+  if (bindError == WSAEACCES) {
+    return L"kept back by Windows (an excluded port range)";
+  }
+  for (const ULONG family: {AF_INET, AF_INET6}) {
+    if (const auto owner = PortOwner(port, tcp, family)) {
+      return ProcessText(*owner);
+    }
+  }
+  return {};
+}
+
+uint64_t NetworkChanges() noexcept {
+  // Registered once, for the program's life: the callback only counts
+  static const bool registered = [] {
+    HANDLE handle = nullptr;
+    return NotifyUnicastIpAddressChange(AF_INET, &OnAddressChange, nullptr, FALSE, &handle) == NO_ERROR;
+  }();
+  (void)registered;
+  return gNetworkChanges.load();
 }
 
 }// namespace OpenDesktopVR::Streams

@@ -743,7 +743,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
       PostQuitMessage(0);
     };
     const auto followPanels = [&] {
-      streams.SetPanels(panels.Panels());
+      streams.SetPanels(panels.Panels(), panels.StreamPanelsElsewhere());
       // The sound shows while the panel shows in VR or its window is open
       streamWindows.Follow(panels.Panels(), [&panels](uint64_t id) { return panels.IsHidden(id); });
       followLite();

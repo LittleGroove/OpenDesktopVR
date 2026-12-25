@@ -21,6 +21,7 @@
 #include <OpenDesktopVR/StreamNet.hpp>
 #include <OpenDesktopVR/StreamNoise.hpp>
 #include <OpenDesktopVR/StreamPairing.hpp>
+#include <OpenDesktopVR/StringUtil.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <thread>
 
@@ -279,11 +281,14 @@ int main() {
     std::mutex acceptedMutex;
     std::condition_variable acceptedReady;
     AcceptHandlers handlers;
+    const auto keptLink = NewLinkId();// a link kept, but its panel isn't on (ADR-054)
     handlers.mDecide = [&](const Key32& caller, const SessionHello& hello) {
       SessionReply reply;
       reply.mName = L"Desk PC";
       reply.mPanel = L"Shows";
-      reply.mStatus = caller == senderKey.mPublic && hello.mLink == storedLink ? SessionStatus::Ok : SessionStatus::Unlinked;
+      reply.mStatus = caller == senderKey.mPublic && hello.mLink == storedLink ? SessionStatus::Ok
+        : caller == senderKey.mPublic && hello.mLink == keptLink             ? SessionStatus::Inactive
+                                                                             : SessionStatus::Unlinked;
       return reply;
     };
     handlers.mSession = [&](std::unique_ptr<SecureChannel> channel, const Key32&, const SessionHello&) {
@@ -331,11 +336,33 @@ int main() {
         "and arrives whole");
       Check(accepted->Send(3, AsBytes("back")) && channel->Receive(type, message) && type == 3 && Same(message, AsBytes("back")),
         "the other way too");
+      // A reader waiting on a peer that stays open and says nothing wakes at
+      // once when its own side shuts down. Shutting a socket down alone
+      // doesn't wake a waiting read on Windows: it waited out its 15 s
+      // timeout (found 2026-12-25), and a new session waited behind it.
+      std::chrono::steady_clock::time_point woke;
+      std::thread waiting([&] {
+        uint8_t t = 0;
+        std::vector<uint8_t> m;
+        channel->Receive(t, m);
+        woke = std::chrono::steady_clock::now();
+      });
+      std::this_thread::sleep_for(300ms);
+      const auto shut = std::chrono::steady_clock::now();
+      channel->Shutdown();
+      waiting.join();
+      const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(woke - shut).count();
+      Check(took < 1000, std::format("shutting a channel down wakes its waiting reader at once ({} ms)", took));
     }
     SessionHello stranger = hello;
     stranger.mLink = NewLinkId();
     auto refused = OpenSession(listener.Where(), senderKey, receiverKey.mPublic, stranger, reply, 5000, why);
     Check(!refused && reply.mStatus == SessionStatus::Unlinked, "an unknown link is told it's unlinked");
+    SessionHello kept = hello;
+    kept.mLink = keptLink;
+    refused = OpenSession(listener.Where(), senderKey, receiverKey.mPublic, kept, reply, 5000, why);
+    Check(!refused && reply.mStatus == SessionStatus::Inactive && reply.mPanel == L"Shows",
+      "a link kept but not on now is told so, not unlinked (ADR-054)");
     const auto impostor = Crypto::NewKeyPair();
     refused = OpenSession(listener.Where(), impostor, receiverKey.mPublic, hello, reply, 5000, why);
     Check(!refused && reply.mStatus == SessionStatus::Unlinked, "the right link from another key is refused");
@@ -377,21 +404,42 @@ int main() {
     getsockname(probe.Get(), reinterpret_cast<sockaddr*>(&local), &size);
     const uint16_t udpPort = ntohs(local.sin_port);
     probe.Close();
+    // The responder has the fourth of the ten ports, as a receiving PC whose
+    // first three were taken would (ADR-054): asking from the first finds it
+    const auto firstPort = static_cast<uint16_t>(udpPort - 3);
     DiscoveryResponder responder(Loopback(), udpPort,
       [&] { return DiscoveryInfo {fingerprint, pairing.load(), 12345}; }, true);
     Check(responder.Running(), "the responder runs");
-    auto replies = Discover(udpPort, "", 500, {Loopback()}, true, false);
+    auto replies = Discover(firstPort, "", 500, {Loopback()}, true, false);
     Check(replies.size() == 1 && replies[0].mPairingOpen && replies[0].mEndpoint.mPort == 12345 && replies[0].mFingerprint == fingerprint,
       "'who has pairing open?' finds it, with its port");
     pairing = false;
-    replies = Discover(udpPort, "", 300, {Loopback()}, true, false);
+    replies = Discover(firstPort, "", 300, {Loopback()}, true, false);
     Check(replies.empty(), "with pairing closed, nobody answers that");
-    replies = Discover(udpPort, fingerprint, 500, {Loopback()}, true, false);
+    replies = Discover(firstPort, fingerprint, 500, {Loopback()}, true, false);
     Check(replies.size() == 1 && replies[0].mEndpoint.mPort == 12345, "'who has this key?' finds it");
-    replies = Discover(udpPort, "0123456789abcdef", 300, {Loopback()}, true, false);
+    replies = Discover(firstPort, "0123456789abcdef", 300, {Loopback()}, true, false);
     Check(replies.empty(), "another key isn't answered");
-    replies = Discover(udpPort, fingerprint, 300, {Loopback()}, false, false);
+    replies = Discover(firstPort, fingerprint, 300, {Loopback()}, false, false);
     Check(replies.empty(), "loopback isn't asked unless tests allow it");
+  });
+
+  Scenario("The streams ports: outside Windows' dynamic range, and who holds one (ADR-054)", [] {
+    Check(DefaultPort + PortCount - 1 < 49152, "all ten are below the range other programs' connections draw from");
+    Check(PortRangeText(DefaultPort) == L"45160-45169", "the firewall rule's ports: " + StringUtil::Narrow(PortRangeText(DefaultPort)));
+    int error = 0;
+    auto held = Streams::Listen(Loopback(), 0, error);
+    sockaddr_in local {};
+    int size = sizeof(local);
+    getsockname(held.Get(), reinterpret_cast<sockaddr*>(&local), &size);
+    const uint16_t port = ntohs(local.sin_port);
+    const auto user = PortUser(port, true, WSAEADDRINUSE);
+    Check(user.find(L"streamlink-test.exe (process ") != std::wstring::npos, "a port in use names its program: " + StringUtil::Narrow(user));
+    Check(PortUser(port, true, WSAEACCES).find(L"kept back by Windows") != std::wstring::npos, "a port Windows keeps back says so");
+    held.Close();
+    Check(PortUser(port, true, WSAEADDRINUSE).empty(), "a free port names nobody");
+    const auto before = NetworkChanges();
+    Check(NetworkChanges() >= before, "network changes are counted without waiting");
   });
 
   Scenario("Addresses: private and on this network only (SM-5)", [] {

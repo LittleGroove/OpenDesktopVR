@@ -189,6 +189,9 @@ class PanelManager {
     std::size_t mPanelCount {0};
   };
   std::vector<ProfileSummary> Profiles() const;
+  // The stream panels of every profile but the active one: the links they
+  // hold are kept while those profiles don't show (ADR-054)
+  std::vector<PanelDefinition> StreamPanelsElsewhere() const;
   const std::string& ActiveProfile() const noexcept {
     return mActiveProfile;
   }

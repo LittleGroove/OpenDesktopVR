@@ -20,7 +20,15 @@
 
 namespace OpenDesktopVR::Streams {
 
-inline constexpr uint16_t DefaultPort = 50160;
+// The receiving PC listens on the first of these ten that's free, for TCP
+// and UDP alike, and says which in its discovery answer (ADR-054). Outside
+// Windows' dynamic range (49152-65535), which other programs' connections
+// draw from at random: 50160, the first choice, was taken that way after a
+// restart, and the receiving PC stopped answering (round 32, 2026-12-25).
+inline constexpr uint16_t DefaultPort = 45160;
+inline constexpr uint16_t PortCount = 10;
+// "45160-45169": the firewall rule's ports, from the first
+std::wstring PortRangeText(uint16_t first);
 // One message on a link at most: a keyframe of a large window is about 1 MB
 inline constexpr std::size_t MaxRecord = 16u * 1024 * 1024;
 
@@ -75,7 +83,7 @@ struct Endpoint {
 
 std::wstring AddressText(const in_addr& address);
 std::wstring EndpointText(const Endpoint& endpoint);
-// "192.168.1.20" or "192.168.1.20:50160"; false for anything else
+// "192.168.1.20" or "192.168.1.20:45160"; false for anything else
 bool ParseEndpoint(std::wstring_view text, Endpoint& endpoint, uint16_t defaultPort = DefaultPort);
 in_addr Loopback() noexcept;
 
@@ -116,5 +124,15 @@ bool SendRecord(SOCKET s, Bytes record) noexcept;
 bool ReceiveRecord(SOCKET s, std::vector<uint8_t>& record, std::size_t maxSize);
 
 std::string SocketErrorText(int error);
+
+// Who holds a local port: "steam.exe (process 1234)", or why it can't be
+// had ("kept back by Windows", an excluded range), or "" if it's free or
+// nobody can be named. For the log and the receiving panel's page.
+std::wstring PortUser(uint16_t port, bool tcp, int bindError);
+
+// How many times this computer's addresses have changed since the program
+// started (Wi-Fi back after sleep, a new address): a sending side looks
+// again at once instead of waiting out its retry. Never waits.
+uint64_t NetworkChanges() noexcept;
 
 }// namespace OpenDesktopVR::Streams

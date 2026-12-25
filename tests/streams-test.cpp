@@ -9,6 +9,12 @@
 // (SM-1, SM-12), input back in log-only mode (SM-7), the link coming back
 // after the sending side restarts (SM-14), and removing one side leaving the
 // other's panel unlinked (SM-13). Sound plays as silence.
+// Reconnecting (ADR-054, 2026-12-25): after either side restarts, the
+// pictures and the sound come back timed to the new run (SM-17); a receiving
+// side whose first port is taken listens on the next, and one with all ten
+// taken says so and names who, then listens once one is free; a receiving
+// panel that isn't on (another profile, turned off) keeps its link; an
+// address typed by hand that no longer answers doesn't stop the search.
 //
 // Needs a GPU encoder and decoder and a sound output: a desktop test.
 
@@ -21,6 +27,7 @@
 #include <OpenDesktopVR/StreamWindow.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -80,6 +87,21 @@ StreamService::Options OptionsFor(const std::filesystem::path& keyFile, uint16_t
   return options;
 }
 
+// A UDP port held, as another program might hold it
+Socket HoldUdp(uint16_t port) {
+  Socket s {socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)};
+  BOOL exclusive = TRUE;
+  setsockopt(s.Get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+  sockaddr_in local {};
+  local.sin_family = AF_INET;
+  local.sin_port = htons(port);
+  local.sin_addr = Loopback();
+  if (bind(s.Get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
+    s.Close();
+  }
+  return s;
+}
+
 double NumberAfter(const std::string& text, const char* label) {
   const std::regex pattern(std::string(label) + R"( ([0-9.]+))");
   std::smatch match;
@@ -96,7 +118,15 @@ int main() {
   wchar_t exe[MAX_PATH] {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   Log::Start({.mFile = std::filesystem::path(exe).replace_extension(L".log"), .mDebuggerOutput = false});
-  const auto port = static_cast<uint16_t>(52000 + GetCurrentProcessId() % 3000);
+  // Ten ports of its own, below Windows' dynamic range as the real ones are
+  const auto port = static_cast<uint16_t>(40000 + (GetCurrentProcessId() % 500) * 10);
+  Winsock winsock;
+
+  Scenario("Looking again: soon, then every 5 s, every 15 s after ten minutes (ADR-054)", [] {
+    Check(RetryDelay(1, 0s) == 2s && RetryDelay(2, 4s) == 3s && RetryDelay(3, 9s) == 5s && RetryDelay(100, 9min) == 5s,
+      "2 s, 3 s, then every 5 s");
+    Check(RetryDelay(130, 10min) == 15s, "every 15 s after ten minutes");
+  });
 
   Scenario("A stream window: the picture fitted with bars, and points on it (decided 2026-12-22)", [] {
     const auto wide = FitPicture(1000, 1000, 1920, 1080);
@@ -200,13 +230,109 @@ int main() {
     Check(counted, "the sending side counted input");
   });
 
-  Scenario("The link comes back after the sending side restarts (SM-14)", [&] {
+  // After a reconnect: pictures shown again, timed to the new run's sound
+  // (SM-17). Before the fix the sound's old timeline refused every new
+  // sample, and pictures were timed against it.
+  const auto flowsAgain = [&](const std::string& after) {
+    const auto receiver = receiving.mService->ReceiverFor(receiving.Panel().mID);
+    if (!Check(receiver != nullptr, "the receiving panel has a receiver")) {
+      return;
+    }
+    const auto before = receiver->Latest().mPicture;
+    Check(WaitFor([&] { return receiver->Latest().mPicture > before + 30; }, 20s), "pictures are shown again " + after);
+    Check(WaitFor([&] { return receiver->SoundPlaying(); }, 10s), "and the sound plays again");
+    receiver->StatsText();// a fresh interval
+    std::this_thread::sleep_for(3s);
+    const auto stats = receiver->StatsText();
+    Log::Info("streams-test: {}", stats);
+    const double drawn = NumberAfter(stats, "drawn");
+    Check(drawn >= 0 && drawn < 5 && stats.find("came after their time") == std::string::npos,
+      std::format("timed to the new run's sound: drawn {:.1f} ms after their moment, no sound refused as old", drawn));
+  };
+  const auto connected = [&] {
+    const auto receiver = receiving.mService->ReceiverFor(receiving.Panel().mID);
+    return receiver && receiver->Connected();
+  };
+
+  Scenario("The link comes back after the sending side restarts, sound and all (SM-14, SM-17)", [&] {
     sending.mService.reset();
     const auto receiver = receiving.mService->ReceiverFor(receiving.Panel().mID);
     Check(WaitFor([&] { return receiver && !receiver->Connected(); }, 20s), "the receiving side sees it go");
     sending.mService = std::make_unique<StreamService>(OptionsFor(root / "sending-key.bin", port));
     sending.mService->SetPanels(sending.mPanels);
     Check(WaitFor([&] { return receiver && receiver->Connected(); }, 30s), "and come back, with no one doing anything");
+    flowsAgain("after the sending side restarted");
+  });
+
+  Scenario("The receiving side restarts with its first port taken: it listens on the next, and the link comes back (ADR-054)", [&] {
+    receiving.mService.reset();
+    // Another program took the first port meanwhile, as on a receiving PC
+    // after a restart (round 32, 2026-12-25)
+    int error = 0;
+    auto heldTcp = Streams::Listen(Loopback(), port, error);
+    auto heldUdp = HoldUdp(port);
+    Check(heldTcp.Valid() && heldUdp.Valid(), "something else holds the first port, TCP and UDP");
+    receiving.mService = std::make_unique<StreamService>(OptionsFor(root / "receiving-key.bin", port));
+    receiving.mService->SetPanels(receiving.mPanels);
+    const bool moved = WaitFor([&] { return receiving.mService->ListeningPort() == port + 1; }, 5s);
+    Check(moved, std::format("it listens on the next port ({} of {}-{})", receiving.mService->ListeningPort(), port, port + PortCount - 1));
+    Check(receiving.mService->ListenProblem().empty(), "with nothing to say on its page");
+    Check(WaitFor(connected, 30s), "the sending side found it there by itself");
+    flowsAgain("after the receiving side restarted");
+  });
+
+  Scenario("All ten ports taken: its page says so and names who; it listens once one is free (ADR-054)", [&] {
+    receiving.mService.reset();
+    std::vector<Socket> held;
+    for (uint16_t i = 0; i < PortCount; ++i) {
+      int error = 0;
+      held.push_back(Streams::Listen(Loopback(), static_cast<uint16_t>(port + i), error));
+    }
+    Check(std::ranges::all_of(held, [](const Socket& s) { return s.Valid(); }), "something else holds all ten");
+    receiving.mService = std::make_unique<StreamService>(OptionsFor(root / "receiving-key.bin", port));
+    receiving.mService->SetPanels(receiving.mPanels);
+    Check(WaitFor([&] { return !receiving.mService->ListenProblem().empty(); }, 5s), "it can't listen");
+    const auto problem = receiving.mService->ListenProblem();
+    Check(problem.find(L"streams-test.exe (process ") != std::wstring::npos, "its page names the program: " + StringUtil::Narrow(problem));
+    const auto card = receiving.mService->Describe(receiving.Panel().mID);
+    Check(card.find(L"can't reach") != std::wstring::npos, "and the panel's card says it: " + StringUtil::Narrow(card));
+    held.clear();
+    Check(WaitFor([&] { return receiving.mService->ListeningPort() == port; }, 8s), "once they're free it listens, within seconds");
+    Check(receiving.mService->ListenProblem().empty(), "and its page clears");
+    Check(WaitFor(connected, 30s), "the link comes back by itself");
+  });
+
+  Scenario("A receiving panel that isn't on keeps its link: the sending side waits, then comes back (ADR-054)", [&] {
+    const auto id = sending.Panel().mID;
+    const auto isOff = [&] { return sending.mService->Describe(id).find(L"isn't on there") != std::wstring::npos; };
+    // In a profile that isn't showing: a game's profile came up
+    const auto kept = receiving.mPanels;
+    receiving.mService->SetPanels({}, kept);
+    const bool off = WaitFor(isOff, 20s);
+    Check(off, "the sending side says the panel isn't on: " + StringUtil::Narrow(sending.mService->Describe(id)));
+    sending.Apply();
+    Check(!sending.Panel().mStream.mUnlinked, "and stays linked (it was told 'unlinked' before, for good)");
+    receiving.mService->SetPanels(kept);
+    Check(WaitFor(connected, 20s), "its profile back, the link comes back by itself");
+    // Turned off
+    receiving.mPanels.front().mEnabled = false;
+    receiving.mService->SetPanels(receiving.mPanels);
+    Check(WaitFor(isOff, 20s), "turned off: the same");
+    sending.Apply();
+    Check(!sending.Panel().mStream.mUnlinked, "still linked");
+    receiving.mPanels.front().mEnabled = true;
+    receiving.mService->SetPanels(receiving.mPanels);
+    Check(WaitFor(connected, 20s), "turned on: back");
+  });
+
+  Scenario("An address typed by hand that no longer answers doesn't stop the search (ADR-054)", [&] {
+    sending.mService.reset();
+    sending.Panel().mStream.mAddress = std::format(L"127.0.0.2:{}", port);// nobody there
+    sending.mService = std::make_unique<StreamService>(OptionsFor(root / "sending-key.bin", port));
+    sending.mService->SetPanels(sending.mPanels);
+    Check(WaitFor(connected, 30s), "the search found the receiving side anyway (it was the only place tried before)");
+    sending.Panel().mStream.mAddress.clear();
+    sending.mService->SetPanels(sending.mPanels);
   });
 
   Scenario("Removing the sending panel leaves the receiving one, unlinked (SM-13)", [&] {

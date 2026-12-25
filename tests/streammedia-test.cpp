@@ -250,6 +250,55 @@ int main() {
     player.Close();
   });
 
+  Scenario("A new run from the sending side starts the sound's clock again (SM-17)", [] {
+    // As after a reconnect: the sending side's samples and times count from
+    // zero again. Before NewRun, all of them were "already played".
+    AudioPlayer player;
+    std::wstring detail;
+    PlayerSettings settings;
+    settings.mStartBufferMs = 200;
+    if (!Check(player.Open(true, settings, detail), "the audio player opened: " + StringUtil::Narrow(detail))) {
+      return;
+    }
+    std::vector<int16_t> block(480 * Channels, 0);
+    const auto play = [&](uint64_t fromSample, std::chrono::milliseconds length, int64_t& runStart) {
+      runStart = Clock::Now100ns();
+      bool accepted = true;
+      for (uint64_t s = fromSample; Clock::Now100ns() - runStart < length.count() * 10'000; s += 480) {
+        const int64_t pts = static_cast<int64_t>(s - fromSample) * 10'000'000 / SampleRate;
+        while (Clock::Now100ns() - runStart < pts) {
+          std::this_thread::sleep_for(1ms);
+        }
+        accepted &= player.Push(pts, s, block.data(), 480);
+      }
+      return accepted;
+    };
+    int64_t firstStart = 0;
+    play(0, 2000ms, firstStart);
+    Check(player.Playing(), "the first run plays");
+    Check(!player.Push(0, 0, block.data(), 480), "the next run's first packet, from zero, was refused as already played (the bug)");
+    player.NewRun();
+    int64_t secondStart = 0;
+    std::atomic<bool> accepted {false};
+    std::thread source([&] { accepted = play(0, 1500ms, secondStart); });
+    int64_t pts = 0;
+    bool timed = false;
+    for (int i = 0; i < 150 && !timed; ++i) {
+      std::this_thread::sleep_for(10ms);
+      timed = player.Playing() && player.MediaTimeAt(Clock::Now100ns(), pts);
+    }
+    Check(timed, "after NewRun it plays again once the buffer fills");
+    std::this_thread::sleep_for(500ms);
+    const int64_t wall = Clock::Now100ns();
+    const bool read = player.MediaTimeAt(wall, pts);
+    source.join();
+    Check(accepted, "every packet of the new run was taken");
+    const double behind = HnsToMs((wall - secondStart) - pts);
+    Check(read && behind > 50 && behind < 500,
+      std::format("the media clock follows the new run, about a buffer behind it ({:.0f} ms)", behind));
+    player.Close();
+  });
+
   Scenario("Sound capture keeps its timeline running through silence (SM-3)", [] {
     LoopbackCapture capture;
     std::mutex mutex;

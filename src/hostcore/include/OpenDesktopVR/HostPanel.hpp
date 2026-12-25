@@ -63,8 +63,8 @@ struct StreamConfig {
   int mMaxWidth {0};             // the widest picture sent; 0: the window's own
   int mSilenceAfterMs {100};     // the sending side fills a silence this long
   double mReleaseAfterSeconds {10};// held input is let go after this long with nothing new
-  // Sending side, Fine tuning: the receiving PC's address, only if it isn't
-  // found by itself ("192.168.1.20" or "192.168.1.20:50160")
+  // Sending side, Fine tuning: the receiving PC's address, tried as well as
+  // the search, never instead of it ("192.168.1.20" or "192.168.1.20:45160")
   std::wstring mAddress;
 
   bool operator==(const StreamConfig&) const = default;

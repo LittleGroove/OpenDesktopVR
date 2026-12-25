@@ -220,9 +220,40 @@ bool StreamSender::Wait(std::chrono::milliseconds time) {
   return !mStop;
 }
 
+bool StreamSender::WaitToLookAgain(std::chrono::milliseconds time, bool& networkChanged) {
+  networkChanged = false;
+  const auto changes = NetworkChanges();
+  const auto until = std::chrono::steady_clock::now() + time;
+  std::unique_lock lock(mMutex);
+  while (!mStop && !mConfigChanged) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= until) {
+      break;
+    }
+    mWake.wait_for(lock, std::min<std::chrono::steady_clock::duration>(until - now, std::chrono::milliseconds(500)));
+    if (NetworkChanges() != changes) {
+      networkChanged = true;
+      break;
+    }
+  }
+  return !mStop;
+}
+
+std::chrono::milliseconds RetryDelay(int failures, std::chrono::steady_clock::duration failingFor) {
+  using namespace std::chrono_literals;
+  if (failingFor >= 10min) {
+    return 15s;
+  }
+  return failures <= 1 ? 2s : failures == 2 ? 3s : 5s;
+}
+
 void StreamSender::Run() {
   MediaFoundation mediaFoundation;
-  int backoffSeconds = 5;
+  constexpr int ConnectMs = 3000;// a home network answers in well under this
+  int failures = 0;              // looks in a row that didn't link (since the last network change)
+  int tries = 0;                 // the same, for the log, through network changes
+  auto firstFailure = std::chrono::steady_clock::now();
+  auto lastLogged = std::chrono::steady_clock::time_point {};
   while (!mStop) {
     SenderConfig config;
     {
@@ -236,30 +267,48 @@ void StreamSender::Run() {
       Wait(std::chrono::hours(1));
       continue;
     }
-    SetState(L"Looking for " + name);
-    std::vector<Endpoint> candidates;
+    if (tries == 0) {
+      SetState(L"Looking for " + name);
+    }
+    // Where to try, best first: whoever answers the search for its key now
+    // (on whichever of the ten ports it has), then an address typed by
+    // hand, then the last address that worked (ADR-054)
+    struct Candidate {
+      Endpoint mEndpoint;
+      const char* mHow;
+    };
+    std::vector<Candidate> candidates;
+    const auto add = [&](const Endpoint& endpoint, const char* how) {
+      if (std::ranges::none_of(candidates, [&](const Candidate& c) { return c.mEndpoint == endpoint; })) {
+        candidates.push_back({endpoint, how});
+      }
+    };
+    std::vector<in_addr> asked;
     if (config.mAddress) {
-      candidates.push_back(*config.mAddress);
-    } else {
-      std::vector<in_addr> extra;
-      if (config.mLastAddress) {
-        extra.push_back(config.mLastAddress->mAddress);
-      }
-      if (config.mAllowLoopback) {
-        extra.push_back(Loopback());// tests: this PC, as pairing asks it too
-      }
-      for (const auto& reply: Discover(config.mPort, Crypto::Fingerprint(config.mReceiverKey), 800, extra, config.mAllowLoopback, config.mBroadcast)) {
-        candidates.push_back(reply.mEndpoint);
-      }
-      if (config.mLastAddress && std::ranges::find(candidates, *config.mLastAddress) == candidates.end()) {
-        candidates.push_back(*config.mLastAddress);
-      }
+      asked.push_back(config.mAddress->mAddress);
+    }
+    if (config.mLastAddress) {
+      asked.push_back(config.mLastAddress->mAddress);
+    }
+    if (config.mAllowLoopback) {
+      asked.push_back(Loopback());// tests: this PC, as pairing asks it too
+    }
+    for (const auto& reply: Discover(config.mPort, Crypto::Fingerprint(config.mReceiverKey), 800, asked, config.mAllowLoopback, config.mBroadcast)) {
+      add(reply.mEndpoint, "it answered the search");
+    }
+    const bool found = !candidates.empty();
+    if (config.mAddress) {
+      add(*config.mAddress, "the address typed in Fine tuning");
+    }
+    if (config.mLastAddress) {
+      add(*config.mLastAddress, "the last address it had");
     }
     bool connected = false;
     bool version = false;
-    std::string why = candidates.empty() ? "not found on this network" : "";
-    for (const auto& endpoint: candidates) {
-      if (mStop || !IsHomePeer(endpoint.mAddress, config.mAllowLoopback)) {
+    bool inactive = false;
+    std::string why = found ? "" : "nothing answered the search for it";
+    for (const auto& candidate: candidates) {
+      if (mStop || !IsHomePeer(candidate.mEndpoint.mAddress, config.mAllowLoopback)) {
         continue;
       }
       SessionHello hello;
@@ -267,14 +316,19 @@ void StreamSender::Run() {
       hello.mName = mMyName;
       hello.mApp = std::string(Product::Version);
       SessionReply reply;
-      auto channel = OpenSession(endpoint, mKey, config.mReceiverKey, hello, reply, 5000, why);
+      std::string attempt;
+      auto channel = OpenSession(candidate.mEndpoint, mKey, config.mReceiverKey, hello, reply, ConnectMs, attempt);
       if (channel) {
         if (mHooks.mNames) {
           mHooks.mNames(config.mPanel, reply.mPanel, reply.mName);
         }
-        backoffSeconds = 5;
+        if (tries > 0) {
+          Log::Info("Streams: '{}' found after {} {}", StringUtil::Narrow(name), tries, tries == 1 ? "look" : "looks");
+        }
+        failures = 0;
+        tries = 0;
         connected = true;
-        RunSession(std::move(channel), endpoint);
+        RunSession(std::move(channel), candidate.mEndpoint, candidate.mHow);
         break;
       }
       if (reply.mStatus == SessionStatus::Unlinked) {
@@ -286,22 +340,47 @@ void StreamSender::Run() {
         break;
       }
       version |= reply.mStatus == SessionStatus::Version;
+      inactive |= reply.mStatus == SessionStatus::Inactive;
+      why += std::format("{}{} ({}): {}", why.empty() ? "" : "; ", StringUtil::Narrow(EndpointText(candidate.mEndpoint)), candidate.mHow, attempt);
     }
     if (connected || mUnlinked || mStop) {
       continue;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (failures == 0 && tries == 0) {
+      firstFailure = now;
+    }
+    ++failures;
+    ++tries;
     if (version) {
       SetState(L"Update Open Desktop VR on " + name + L" (it runs another version)");
+    } else if (inactive) {
+      SetState(L"Waiting for " + name + L": the panel for this stream isn't on there (another profile is showing, or the panel is "
+                                        L"turned off)");
+    } else if (!found) {
+      SetState(L"Waiting for " + name + L": not found on this network yet. Is Open Desktop VR running there?");
     } else {
       SetState(L"Waiting for " + name);
     }
-    Log::Info("Streams: '{}' wasn't reached ({}); trying again in {} s", StringUtil::Narrow(name), why, backoffSeconds);
-    Wait(std::chrono::seconds(backoffSeconds));
-    backoffSeconds = std::min(backoffSeconds * 2, 60);
+    // The first miss, then once a minute: the log stays readable through a long wait
+    if (tries == 1 || now - lastLogged >= std::chrono::minutes(1)) {
+      lastLogged = now;
+      Log::Info("Streams: '{}' wasn't reached{}: {}; looking again every few seconds", StringUtil::Narrow(name),
+        tries == 1 ? std::string {} : std::format(" ({} looks so far)", tries), why);
+    }
+    bool networkChanged = false;
+    if (!WaitToLookAgain(RetryDelay(failures, now - firstFailure), networkChanged)) {
+      break;
+    }
+    if (networkChanged) {
+      Log::Info("Streams: this computer's network changed; looking for '{}' now", StringUtil::Narrow(name));
+      failures = 0;// soon again, as at first
+      firstFailure = std::chrono::steady_clock::now();
+    }
   }
 }
 
-void StreamSender::RunSession(std::unique_ptr<SecureChannel> channel, const Endpoint& endpoint) {
+void StreamSender::RunSession(std::unique_ptr<SecureChannel> channel, const Endpoint& endpoint, const char* how) {
   SenderConfig config;
   {
     std::scoped_lock lock(mMutex);
@@ -313,7 +392,7 @@ void StreamSender::RunSession(std::unique_ptr<SecureChannel> channel, const Endp
   if (mHooks.mAddressWorked) {
     mHooks.mAddressWorked(config.mPanel, endpoint);
   }
-  Log::Info("Streams: linked to '{}' at {}", StringUtil::Narrow(name), StringUtil::Narrow(EndpointText(endpoint)));
+  Log::Info("Streams: linked to '{}' at {} ({})", StringUtil::Narrow(name), StringUtil::Narrow(EndpointText(endpoint)), how);
   SendQueue queue;
   std::atomic<bool> ended {false};
 
@@ -526,6 +605,9 @@ void StreamSender::RunSession(std::unique_ptr<SecureChannel> channel, const Endp
       Log::Info("Streams: sending {} at {}x{}: {}", StringUtil::Narrow(what), newEncoder->Width(), newEncoder->Height(),
         StringUtil::Narrow(newEncoder->Settings()));
       start = Clock::Now100ns();
+      // Times and samples start from zero again: the receiving side starts
+      // its clock afresh (SM-17). Queued before any of the new run's media.
+      sendControl(Json {{"type", "run"}});
       encodedWidth = newEncoder->Width();
       encodedHeight = newEncoder->Height();
       {

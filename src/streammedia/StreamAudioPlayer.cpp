@@ -309,10 +309,10 @@ void AudioPlayer::SetVolume(float volume, bool muted) noexcept {
   mMuted = muted;
 }
 
-void AudioPlayer::Push(int64_t pts, uint64_t firstSample, const int16_t* pcm, uint32_t frames) {
+bool AudioPlayer::Push(int64_t pts, uint64_t firstSample, const int16_t* pcm, uint32_t frames) {
   std::scoped_lock lock(mMutex);
   if (mHaveNext && firstSample + frames <= mNextSample) {
-    return;// already past it
+    return false;// already past it
   }
   Packet packet;
   packet.mFirst = firstSample;
@@ -331,6 +331,45 @@ void AudioPlayer::Push(int64_t pts, uint64_t firstSample, const int16_t* pcm, ui
     mNextSample = front.mFirst + front.mPcm.size() / Channels;
     mPackets.pop_front();
   }
+  return true;
+}
+
+void AudioPlayer::NewRun() {
+  {
+    std::scoped_lock lock(mMutex);
+    mPackets.clear();
+    mQueuedFrames = 0;
+    mHaveNext = false;
+    mNextSample = 0;
+    mHistory.clear();
+    mRestartPending = true;
+    mStarted = false;// no media time until the new run plays
+  }
+  if (mWake) {
+    SetEvent(mWake);
+  }
+}
+
+// On the sound thread: Windows' buffer still holds the old run, so the
+// stream stops and is flushed (its clock back to 0), and the clock's
+// corrections start again with the new run
+void AudioPlayer::RestartRun() {
+  mClient->Stop();
+  mClient->Reset();
+  std::scoped_lock lock(mMutex);
+  mRestartPending = false;
+  // The clock counts from 0 with the next frame written
+  mHeardOffset = static_cast<double>(mWritten);
+  mHaveBaseline = false;
+  mBaselineSum = 0;
+  mBaselineCount = 0;
+  mCheckSum = 0;
+  mCheckCount = 0;
+  mTargetMs = mSettings.mStartBufferMs;
+  mFillEma = -1;
+  mTrimmed = false;
+  mDropDebt = 0;
+  mStarted = false;
 }
 
 void AudioPlayer::Fill(uint32_t frames) {
@@ -341,6 +380,7 @@ void AudioPlayer::Fill(uint32_t frames) {
   const float gain = (mSilent || mMuted) ? 0.0f : mGain.load();
   std::scoped_lock lock(mMutex);
   uint32_t done = 0;
+  const bool restarting = mRestartPending;// the old run's device: silence until it's flushed
   auto write = [&](const int16_t* source, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
       for (uint32_t c = 0; c < mDeviceChannels; ++c) {
@@ -361,6 +401,10 @@ void AudioPlayer::Fill(uint32_t frames) {
       mHistory.push_back({mWritten + done, count, real, pts});
     }
   };
+  if (restarting) {
+    write(nullptr, frames);
+    done = frames;
+  }
   while (done < frames) {
     const uint32_t wanted = frames - done;
     if (mPackets.empty()) {
@@ -542,6 +586,15 @@ void AudioPlayer::Run() {
       if (!Reopen()) {
         retryAt = Clock::QpcNow() + Clock::QpcFrequency();
       }
+      continue;
+    }
+    bool restart = false;
+    {
+      std::scoped_lock lock(mMutex);
+      restart = mRestartPending && mClient;
+    }
+    if (restart) {
+      RestartRun();
       continue;
     }
     if (!mClient) {
