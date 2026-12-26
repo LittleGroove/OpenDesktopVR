@@ -125,10 +125,18 @@ bool ReceiveRecord(SOCKET s, std::vector<uint8_t>& record, std::size_t maxSize);
 
 std::string SocketErrorText(int error);
 
-// Who holds a local port: "steam.exe (process 1234)", or why it can't be
-// had ("kept back by Windows", an excluded range), or "" if it's free or
-// nobody can be named. For the log and the receiving panel's page.
+// Who holds a local port, worded to follow "by": "steam.exe (process 1234)",
+// or "Windows (an excluded port range)" for WSAEACCES. "" if it's free or
+// nobody can be named: a socket only bound, not listening or connected, holds
+// a port (WSAEADDRINUSE) without appearing in Windows' tables, so callers say
+// "another program" then. For the log and the receiving panel's page.
 std::wstring PortUser(uint16_t port, bool tcp, int bindError);
+// The process Windows' tables list on a local port (TCP listening or
+// connected, or UDP; IPv4 or IPv6), if any. A TCP socket only bound isn't
+// listed. For PortUser and the network report.
+std::optional<unsigned long> PortOwnerProcess(uint16_t port, bool tcp);
+// "steam.exe (process 1234)", or "process 1234" when it can't be opened
+std::wstring ProcessDescription(unsigned long process);
 
 // How many times this computer's addresses have changed since the program
 // started (Wi-Fi back after sleep, a new address): a sending side looks

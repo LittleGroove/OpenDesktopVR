@@ -15,6 +15,10 @@
 // taken says so and names who, then listens once one is free; a receiving
 // panel that isn't on (another profile, turned off) keeps its link; an
 // address typed by hand that no longer answers doesn't stop the search.
+// The network report (ADR-055, SM-19): each side's report says what it sees,
+// names what holds each streams port (a port only bound too, which Windows'
+// tables don't list), finds the other side as a sending computer would, and
+// changes nothing.
 //
 // Needs a GPU encoder and decoder and a sound output: a desktop test.
 
@@ -22,6 +26,7 @@
 
 #include <OpenDesktopVR/HostPanel.hpp>
 #include <OpenDesktopVR/Log.hpp>
+#include <OpenDesktopVR/NetworkReport.hpp>
 #include <OpenDesktopVR/StreamCrypto.hpp>
 #include <OpenDesktopVR/StreamService.hpp>
 #include <OpenDesktopVR/StreamWindow.hpp>
@@ -33,6 +38,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <regex>
 #include <thread>
@@ -143,6 +149,24 @@ int main() {
     Check(u == 1.0f && v == 0.0f, "a drag past the edge stays on the picture's edge");
     Check(!PicturePoint(FitPicture(0, 0, 1920, 1080), 0, 0) && !PicturePoint(FitPicture(800, 600, 0, 0), 10, 10),
       "a minimized window, or no picture: no point");
+  });
+
+  Scenario("netsh's port ranges, read by their numbers in any language (ADR-055)", [] {
+    const auto english = ParseExcludedRanges(
+      "\r\nProtocol tcp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n----------    --------\r\n"
+      "      5357        5357\r\n     50000       50059     *\r\n\r\n* - Administered port exclusions.\r\n");
+    Check(english.size() == 2 && english[0].mFirst == 5357 && english[0].mLast == 5357 && english[1].mFirst == 50000
+            && english[1].mLast == 50059,
+      std::format("English: two ranges ({})", english.size()));
+    const auto german = ParseExcludedRanges("Protokoll tcp Portausschlussbereiche\r\n\r\nStartport    Endport\r\n"
+                                            "----------    --------\r\n     45100       45199\r\n");
+    Check(german.size() == 1 && german[0].mFirst == 45100 && german[0].mLast == 45199, "another language: the same");
+    Check(ParseExcludedRanges("Protocol udp Port Exclusion Ranges\r\n\r\nStart Port    End Port\r\n").empty(), "none: none");
+    const auto dynamic = ParseDynamicRange("Protocol tcp Dynamic Port Range\r\n---------------------------------\r\n"
+                                           "Start Port      : 49152\r\nNumber of Ports : 16384\r\n");
+    Check(dynamic && dynamic->mFirst == 49152 && dynamic->mLast == 65535, "the dynamic range: 49152-65535");
+    Check(!ParseDynamicRange("The requested operation requires elevation.") && !ParseDynamicRange("Start Port : 60000\r\nNumber of Ports : 9000"),
+      "nothing, or past 65535: not a range");
   });
 
   Computer receiving;
@@ -335,6 +359,54 @@ int main() {
     sending.mService->SetPanels(sending.mPanels);
   });
 
+  Scenario("The network report: what each side sees, and it changes nothing (ADR-055, SM-19)", [&] {
+    Check(WaitFor(connected, 30s), "linked and connected to start with");
+    const auto listening = receiving.mService->ListeningPort();
+    const auto last = static_cast<uint16_t>(port + PortCount - 1);
+    // A TCP port only bound, never listening: Windows' tables don't list it,
+    // yet a listener can't have it (found 2026-12-25)
+    Socket boundOnly {socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    sockaddr_in local {};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(last);
+    local.sin_addr = Loopback();
+    Check(bind(boundOnly.Get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0, "a port only bound");
+    const auto save = [&](const char* name, const std::string& text) {
+      std::ofstream(std::filesystem::path(exe).replace_filename(name), std::ios::binary) << text;
+    };
+    auto receivingInput = receiving.mService->ReportInput();
+    receivingInput.mVersion = "test";
+    const auto started = std::chrono::steady_clock::now();
+    const auto received = MakeNetworkReport(receivingInput);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    save("streams-test-report-receiving.txt", received);
+    Check(received.starts_with("Open Desktop VR: network report") && received.find("It only looks") != std::string::npos,
+      std::format("the receiving side's report says what it is (made in {} ms)", took));
+    const auto ports = std::format("The streams ports ({}-{})", port, last);
+    for (const auto& part: {std::string {"This computer"}, std::string {"Networks"}, std::string {"Windows' firewall"}, ports,
+           std::string {"Open Desktop VR's streams here"}, std::string {"The search"}}) {
+      Check(received.find("\r\n" + part + "\r\n---") != std::string::npos, std::format("it has its part \"{}\"", part));
+    }
+    Check(received.find(std::format("{}  TCP: this program, listening.", listening)) != std::string::npos,
+      std::format("it names this program on its listening port, {}", listening));
+    Check(received.find(std::format("Waiting for sending computers on port {}", listening)) != std::string::npos, "and says it waits there");
+    Check(received.find(std::format("{}  TCP: in use by another program (one holding it without listening", last)) != std::string::npos,
+      "a port only bound shows as taken, though Windows doesn't name it");
+    Check(received.find("\"Shows\" shows a window from another computer") != std::string::npos, "it lists the receiving panel");
+    auto sendingInput = sending.mService->ReportInput();
+    sendingInput.mVersion = "test";
+    const auto sent = MakeNetworkReport(sendingInput);
+    save("streams-test-report-sending.txt", sent);
+    Check(sent.find("answered from 127.0.0.1 (port " + std::to_string(listening) + ")") != std::string::npos,
+      "the sending side's search finds the receiving side, as a sending computer looks");
+    Check(sent.find("Not waiting for sending computers") != std::string::npos, "and says the sending side doesn't wait");
+    boundOnly.Close();
+    Check(receiving.mService->ListeningPort() == listening && connected(), "nothing changed: the same port, still connected");
+    sending.Apply();
+    receiving.Apply();
+    Check(!sending.Panel().mStream.mUnlinked && !receiving.Panel().mStream.mUnlinked, "and both still linked");
+  });
+
   Scenario("Removing the sending panel leaves the receiving one, unlinked (SM-13)", [&] {
     sending.mService->Unlink(sending.Panel().mID);
     sending.mPanels.clear();
@@ -348,7 +420,12 @@ int main() {
     receiving.Apply();
     Check(receiving.mService->Describe(receiving.Panel().mID).find(L"Unlinked") != std::wstring::npos,
       "it says so: " + StringUtil::Narrow(receiving.mService->Describe(receiving.Panel().mID)));
-    Check(receiving.mService->PairingCode(receiving.Panel().mID).has_value(), "and can be linked again with a new code");
+    const auto code = receiving.mService->PairingCode(receiving.Panel().mID);
+    Check(code.has_value(), "and can be linked again with a new code");
+    const auto report = MakeNetworkReport(receiving.mService->ReportInput());
+    Check(code && report.find(*code) == std::string::npos && report.find(code->substr(0, 3) + " " + code->substr(3)) == std::string::npos
+            && report.find("its page shows a code to link again") != std::string::npos,
+      "the network report says a code shows, but never holds it");
   });
 
   sending.mService.reset();

@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace OpenDesktopVR::Streams {
 
@@ -49,6 +50,33 @@ bool AnyRule() noexcept;
 // (Windows asks the user) and waits for it. Its exit code, or nullopt if
 // the user said no or it couldn't start.
 std::optional<unsigned long> RunElevated(const std::filesystem::path& program, const std::wstring& arguments);
+
+// For the network report (ADR-055): the rules that concern this program,
+// read, never changed. Streams' own rules by name, and any rule for a
+// program of the same file name (Windows' own question adds those, allowing
+// or blocking; another copy of the program may have some).
+struct RuleFacts {
+  std::wstring mName;
+  std::wstring mApplication;// environment variables expanded
+  bool mThisProgram {false};// for this very file
+  bool mEnabled {false};
+  bool mInbound {false};
+  bool mAllow {false};
+  long mProtocol {0};       // 6 TCP, 17 UDP, 256 any
+  std::wstring mLocalPorts; // "*" or empty: any
+  std::wstring mRemoteAddresses;
+  long mProfiles {0};       // NET_FW_PROFILE2_DOMAIN 1, PRIVATE 2, PUBLIC 4
+};
+struct Facts {
+  std::wstring mError;      // when the firewall couldn't be read
+  bool mOnDomain {false};
+  bool mOnPrivate {false};
+  bool mOnPublic {false};
+  long mCurrentProfiles {0};// the profiles of the networks connected now
+  std::vector<RuleFacts> mRules;
+};
+// Needs COM on the calling thread. Never throws.
+Facts ReadFacts(const std::filesystem::path& program) noexcept;
 
 }// namespace Firewall
 }// namespace OpenDesktopVR::Streams

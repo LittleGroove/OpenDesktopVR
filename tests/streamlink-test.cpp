@@ -435,7 +435,7 @@ int main() {
     const uint16_t port = ntohs(local.sin_port);
     const auto user = PortUser(port, true, WSAEADDRINUSE);
     Check(user.find(L"streamlink-test.exe (process ") != std::wstring::npos, "a port in use names its program: " + StringUtil::Narrow(user));
-    Check(PortUser(port, true, WSAEACCES).find(L"kept back by Windows") != std::wstring::npos, "a port Windows keeps back says so");
+    Check(PortUser(port, true, WSAEACCES) == L"Windows (an excluded port range)", "a port Windows keeps back says so, worded to follow \"by\"");
     held.Close();
     Check(PortUser(port, true, WSAEADDRINUSE).empty(), "a free port names nobody");
     const auto before = NetworkChanges();

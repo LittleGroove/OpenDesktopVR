@@ -1106,8 +1106,10 @@ void SettingsWindow::PanelDetails(PanelDefinition panel) {
   }
   if (receiving) {
     StreamLinkSection(panel);
+    StreamReportSection();
   } else if (sending) {
     StreamSendingSection(panel, changed);
+    StreamReportSection();
   }
 
   if (isWindow || sending) {

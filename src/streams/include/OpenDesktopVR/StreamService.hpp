@@ -10,6 +10,7 @@
 #pragma once
 
 #include <OpenDesktopVR/HostPanel.hpp>
+#include <OpenDesktopVR/NetworkReport.hpp>
 #include <OpenDesktopVR/StreamLink.hpp>
 #include <OpenDesktopVR/StreamNet.hpp>
 #include <OpenDesktopVR/StreamProtocol.hpp>
@@ -123,6 +124,9 @@ class StreamService {
 
   // For the panel's card and page
   std::wstring Describe(uint64_t panel) const;
+  // For the network report (ADR-055): this side's state, at once and with
+  // no pairing code in it. The report itself runs on a worker.
+  NetworkReportInput ReportInput() const;
   bool Connected(uint64_t panel) const;
   // A sending panel is streaming now (updates wait, SM-11)
   bool Streaming() const;

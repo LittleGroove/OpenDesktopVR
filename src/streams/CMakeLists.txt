@@ -14,6 +14,7 @@ odvr_module(
   StreamSource.cpp
   StreamHands.cpp
   StreamWindow.cpp
+  NetworkReport.cpp
   DEPS
   odvr::streamlink
   odvr::streammedia

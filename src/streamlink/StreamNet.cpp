@@ -415,14 +415,25 @@ void CALLBACK OnAddressChange(PVOID, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION
 
 std::wstring PortUser(uint16_t port, bool tcp, int bindError) {
   if (bindError == WSAEACCES) {
-    return L"kept back by Windows (an excluded port range)";
+    return L"Windows (an excluded port range)";
   }
-  for (const ULONG family: {AF_INET, AF_INET6}) {
-    if (const auto owner = PortOwner(port, tcp, family)) {
-      return ProcessText(*owner);
-    }
+  if (const auto owner = PortOwnerProcess(port, tcp)) {
+    return ProcessText(*owner);
   }
   return {};
+}
+
+std::optional<unsigned long> PortOwnerProcess(uint16_t port, bool tcp) {
+  for (const ULONG family: {AF_INET, AF_INET6}) {
+    if (const auto owner = PortOwner(port, tcp, family)) {
+      return *owner;
+    }
+  }
+  return std::nullopt;
+}
+
+std::wstring ProcessDescription(unsigned long process) {
+  return ProcessText(process);
 }
 
 uint64_t NetworkChanges() noexcept {

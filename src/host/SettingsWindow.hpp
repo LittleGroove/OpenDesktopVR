@@ -252,6 +252,9 @@ class SettingsWindow {
   void StreamAddressSection(PanelDefinition& panel, bool& changed);
   void StreamSoundSection(PanelDefinition& panel, bool& changed);
   void StreamTuningSection(PanelDefinition& panel, bool& changed);
+  // Either side: the network report (ADR-055), made on a worker
+  void StreamReportSection();
+  void StartNetworkReport();
   // While a pairing code shows: paint again in a second (its time left)
   void RepaintInASecond();
   Streams::StreamService* mStreams {nullptr};
@@ -263,6 +266,12 @@ class SettingsWindow {
   std::array<char, 128> mStreamAddress {};
   bool mFirewallChecked {false};// once a window opening
   std::optional<bool> mAutostartOn;// read once a window opening
+  struct ReportSaved {
+    std::filesystem::path mFile;
+    std::string mError;// empty when saved
+  };
+  ThreadUtil::BackgroundTask<ReportSaved> mReportTask;
+  std::optional<ReportSaved> mReportSaved;
 
   HINSTANCE mInstance {nullptr};
   RenderLoop& mRenderer;

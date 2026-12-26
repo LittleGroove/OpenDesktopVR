@@ -835,6 +835,60 @@ std::optional<StreamService::WindowPoint> StreamService::PanelPoint(uint64_t pan
   return point;
 }
 
+NetworkReportInput StreamService::ReportInput() const {
+  NetworkReportInput input;
+  input.mProgram = mOptions.mProgram;
+  input.mFirstPort = mOptions.mPort;
+  input.mTestInstance = mOptions.mTestInstance;
+  if (!mKey) {
+    return input;
+  }
+  input.mFingerprint = Crypto::Fingerprint(mKey->mPublic);
+  input.mListening = mListenPort.load();
+  input.mListenProblem = ListenProblem();
+  std::map<uint64_t, PanelDefinition> active;
+  std::map<std::pair<std::string, std::string>, std::wstring> known;
+  {
+    std::scoped_lock lock(mMutex);
+    active = mPanels;
+    known = mKnownLinks;
+  }
+  const auto fingerprintOf = [](const std::string& hex) {
+    const auto key = KeyFromHex(hex);
+    return key ? Crypto::Fingerprint(*key) : std::string {};
+  };
+  for (const auto& [id, panel]: active) {
+    const bool sending = IsSendingStream(panel);
+    if (!sending && !IsReceivingStream(panel)) {
+      continue;// not set up yet: nothing on the network
+    }
+    NetworkReportInput::Panel entry;
+    entry.mName = panel.mName;
+    entry.mSending = sending;
+    entry.mLinked = Linked(panel);
+    entry.mPeerName = panel.mStream.mPeerName;
+    entry.mPeerFingerprint = fingerprintOf(panel.mStream.mPeerKey);
+    entry.mLastAddress = StringUtil::Widen(panel.mStream.mPeerAddress);
+    entry.mTypedAddress = panel.mStream.mAddress;
+    // An unlinked receiving panel's card holds its code: never in a report
+    entry.mState = entry.mLinked || sending ? Describe(id)
+                   : panel.mStream.mUnlinked ? L"Unlinked: its page shows a code to link again"
+                                             : L"Not linked yet: its page shows a code to link";
+    input.mWantsToListen |= !sending;
+    input.mPanels.push_back(std::move(entry));
+  }
+  for (const auto& [link, name]: known) {
+    NetworkReportInput::Panel entry;
+    entry.mName = name;
+    entry.mOn = false;
+    entry.mLinked = true;
+    entry.mPeerFingerprint = fingerprintOf(link.second);
+    input.mWantsToListen = true;
+    input.mPanels.push_back(std::move(entry));
+  }
+  return input;
+}
+
 bool StreamService::Connected(uint64_t panel) const {
   std::scoped_lock lock(mMutex);
   if (const auto it = mReceivers.find(panel); it != mReceivers.end()) {

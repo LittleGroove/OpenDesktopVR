@@ -225,6 +225,93 @@ long RemoveRules() noexcept {
   }
 }
 
+Facts ReadFacts(const std::filesystem::path& program) noexcept {
+  Facts facts;
+  try {
+    auto policy = winrt::create_instance<INetFwPolicy2>(__uuidof(NetFwPolicy2));
+    VARIANT_BOOL on = VARIANT_FALSE;
+    if (SUCCEEDED(policy->get_FirewallEnabled(NET_FW_PROFILE2_DOMAIN, &on))) {
+      facts.mOnDomain = on == VARIANT_TRUE;
+    }
+    if (SUCCEEDED(policy->get_FirewallEnabled(NET_FW_PROFILE2_PRIVATE, &on))) {
+      facts.mOnPrivate = on == VARIANT_TRUE;
+    }
+    if (SUCCEEDED(policy->get_FirewallEnabled(NET_FW_PROFILE2_PUBLIC, &on))) {
+      facts.mOnPublic = on == VARIANT_TRUE;
+    }
+    policy->get_CurrentProfileTypes(&facts.mCurrentProfiles);
+    winrt::com_ptr<INetFwRules> rules;
+    winrt::check_hresult(policy->get_Rules(rules.put()));
+    winrt::com_ptr<IUnknown> unknown;
+    winrt::check_hresult(rules->get__NewEnum(unknown.put()));
+    winrt::com_ptr<IEnumVARIANT> items;
+    winrt::check_hresult(unknown->QueryInterface(IID_PPV_ARGS(items.put())));
+    const auto fileName = program.filename().wstring();
+    const auto expand = [](const std::wstring& text) {
+      wchar_t expanded[1024] {};
+      const DWORD length = ExpandEnvironmentStringsW(text.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+      return length > 0 && length <= std::size(expanded) ? std::wstring(expanded) : text;
+    };
+    // A computer has hundreds of rules; a bound keeps a broken enumerator finite
+    for (int i = 0; i < 100'000; ++i) {
+      VARIANT item;
+      VariantInit(&item);
+      ULONG fetched = 0;
+      if (items->Next(1, &item, &fetched) != S_OK || fetched == 0) {
+        break;
+      }
+      winrt::com_ptr<INetFwRule> rule;
+      if (item.vt == VT_DISPATCH && item.pdispVal) {
+        item.pdispVal->QueryInterface(IID_PPV_ARGS(rule.put()));
+      }
+      VariantClear(&item);
+      if (!rule) {
+        continue;
+      }
+      BSTR text = nullptr;
+      rule->get_Name(&text);
+      const auto name = Read(text);
+      text = nullptr;
+      rule->get_ApplicationName(&text);
+      const auto application = expand(Read(text));
+      const bool ours = name == TcpRuleName || name == UdpRuleName;
+      const bool thisProgram = !application.empty() && StringUtil::EqualsIgnoreCase(application, program.wstring());
+      const bool sameName = !application.empty() && !fileName.empty()
+        && StringUtil::EqualsIgnoreCase(StringUtil::FileNamePart(application), fileName);
+      if (!ours && !thisProgram && !sameName) {
+        continue;
+      }
+      RuleFacts entry;
+      entry.mName = name;
+      entry.mApplication = application;
+      entry.mThisProgram = thisProgram;
+      VARIANT_BOOL enabled = VARIANT_FALSE;
+      rule->get_Enabled(&enabled);
+      entry.mEnabled = enabled == VARIANT_TRUE;
+      NET_FW_RULE_DIRECTION direction = NET_FW_RULE_DIR_IN;
+      rule->get_Direction(&direction);
+      entry.mInbound = direction == NET_FW_RULE_DIR_IN;
+      NET_FW_ACTION action = NET_FW_ACTION_BLOCK;
+      rule->get_Action(&action);
+      entry.mAllow = action == NET_FW_ACTION_ALLOW;
+      rule->get_Protocol(&entry.mProtocol);
+      text = nullptr;
+      rule->get_LocalPorts(&text);
+      entry.mLocalPorts = Read(text);
+      text = nullptr;
+      rule->get_RemoteAddresses(&text);
+      entry.mRemoteAddresses = Read(text);
+      rule->get_Profiles(&entry.mProfiles);
+      facts.mRules.push_back(std::move(entry));
+    }
+  } catch (const winrt::hresult_error& error) {
+    facts.mError = std::format(L"{:08x}: {}", static_cast<uint32_t>(error.code().value), std::wstring_view {error.message()});
+  } catch (...) {
+    facts.mError = L"unexpected error";
+  }
+  return facts;
+}
+
 std::optional<unsigned long> RunElevated(const std::filesystem::path& program, const std::wstring& arguments) {
   SHELLEXECUTEINFOW info {};
   info.cbSize = sizeof(info);

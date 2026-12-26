@@ -13,16 +13,24 @@
 #include "SettingsControls.hpp"
 
 #include <OpenDesktopVR/Autostart.hpp>
+#include <OpenDesktopVR/FileUtil.hpp>
 #include <OpenDesktopVR/Log.hpp>
+#include <OpenDesktopVR/NetworkReport.hpp>
 #include <OpenDesktopVR/ProcessUtil.hpp>
+#include <OpenDesktopVR/Product.hpp>
 #include <OpenDesktopVR/StreamPairing.hpp>
 #include <OpenDesktopVR/StreamService.hpp>
+#include <OpenDesktopVR/StringUtil.hpp>
+#include <OpenDesktopVR/Theme.hpp>
 
 #include <imgui.h>
+
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <system_error>
 
 namespace OpenDesktopVR::Host {
 
@@ -282,6 +290,97 @@ void SettingsWindow::StreamSendingSection(PanelDefinition& panel, bool& changed)
   }
   if (!*mAutostartOn) {
     ImGui::TextDisabled("It sends only while Open Desktop VR runs here. \"Start with Windows\" is on the General tab.");
+  }
+}
+
+// Either side, under the link: the network report (ADR-055, SM-19), for
+// when the computers don't find each other. It only looks; it's saved in
+// the logs folder, where a test round's logs are gathered from.
+void SettingsWindow::StreamReportSection() {
+  if (!mStreams) {
+    return;
+  }
+  ImGui::Spacing();
+  ImGui::BeginDisabled(mReportTask.Started());
+  if (ImGui::Button(mReportTask.Started() ? "Making the network report..." : "Network report")) {
+    StartNetworkReport();
+  }
+  ImGui::EndDisabled();
+  Help("For when the computers don't find each other. It writes down what this computer's network looks like to "
+       "Open Desktop VR: its addresses, the network's type, Windows' firewall, the streams ports and what holds them, "
+       "and whether the other computer answers. It changes nothing and takes a few seconds. Make one on each computer; "
+       "it's saved in the logs folder.");
+  if (mReportTask.Started()) {
+    if (!mReportTask.Running()) {
+      mReportSaved = mReportTask.Take().value_or(ReportSaved {{}, "unexpected error"});
+    } else {
+      KeepPainting(2);
+    }
+  }
+  if (!mReportSaved) {
+    return;
+  }
+  if (!mReportSaved->mError.empty()) {
+    const auto red = Theme::ToRgba(Theme::StatusProblem);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4 {red.r, red.g, red.b, red.a});
+    ImGui::TextWrapped("Couldn't save it: %s", mReportSaved->mError.c_str());
+    ImGui::PopStyleColor();
+    return;
+  }
+  ImGui::TextDisabled("Saved %s.", Utf8(mReportSaved->mFile.filename().wstring()).c_str());
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Open it")) {
+    ShellExecuteW(mWindow, L"open", mReportSaved->mFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton("Show it")) {
+    const auto select = std::format(L"/select,\"{}\"", mReportSaved->mFile.wstring());
+    ShellExecuteW(mWindow, L"open", L"explorer.exe", select.c_str(), nullptr, SW_SHOWNORMAL);
+  }
+}
+
+void SettingsWindow::StartNetworkReport() {
+  if (!mStreams || mReportTask.Started()) {
+    return;
+  }
+  mReportSaved.reset();
+  auto input = mStreams->ReportInput();
+  const auto folder = Product::LogsFolder();
+  try {
+    mReportTask = ThreadUtil::BackgroundTask<ReportSaved>::Start(L"Network report", [input = std::move(input), folder]() mutable {
+      ReportSaved saved;
+      if (folder.empty()) {
+        saved.mError = "the logs folder isn't known";
+        return saved;
+      }
+      input.mVersion = std::format("{} ({})", Product::Version, Product::BuildDescription());
+      const auto text = Streams::MakeNetworkReport(input);
+      SYSTEMTIME time {};
+      GetLocalTime(&time);
+      saved.mFile = folder / std::format(L"network-report-{:04}{:02}{:02}-{:02}{:02}{:02}.txt", time.wYear, time.wMonth, time.wDay,
+                               time.wHour, time.wMinute, time.wSecond);
+      if (FileUtil::WriteAtomic(saved.mFile, text).mOutcome == FileUtil::WriteOutcome::Failed) {
+        saved.mError = "the logs folder couldn't be written to";
+        return saved;
+      }
+      Log::Info("Streams: a network report was saved as {}", StringUtil::Narrow(saved.mFile.filename().wstring()));
+      // The newest ten are kept
+      std::vector<std::filesystem::path> reports;
+      std::error_code error;
+      for (const auto& entry: std::filesystem::directory_iterator(folder, error)) {
+        const auto name = entry.path().filename().wstring();
+        if (name.starts_with(L"network-report-") && name.ends_with(L".txt")) {
+          reports.push_back(entry.path());
+        }
+      }
+      std::ranges::sort(reports);
+      for (std::size_t i = 0; i + 10 < reports.size(); ++i) {
+        std::filesystem::remove(reports[i], error);
+      }
+      return saved;
+    });
+  } catch (const std::system_error&) {
+    mReportSaved = ReportSaved {{}, "no thread could be started for it"};
   }
 }
 
