@@ -3,9 +3,10 @@
 //
 // Streams' media (ADR-053, doc 16) on this PC: a picture through the
 // hardware H.264 encoder and back through the decoder, the audio player's
-// media clock (SM-2) across a device reopen, the sound capture's timeline
-// through silence (SM-3), and input placement and guards in log-only mode
-// (SM-7). The audio player writes silence: nothing is heard.
+// media clock (SM-2) across a device reopen, the volume's boost and its
+// limiter (SM-20), the sound capture's timeline through silence (SM-3), and
+// input placement and guards in log-only mode (SM-7). The audio player
+// writes silence: nothing is heard.
 //
 // Needs a graphics card with an H.264 encoder and a sound output, so it's a
 // desktop test (CI skips it).
@@ -20,14 +21,18 @@
 #include <OpenDesktopVR/StreamInputInjector.hpp>
 #include <OpenDesktopVR/StreamMedia.hpp>
 #include <OpenDesktopVR/StreamProtocol.hpp>
+#include <OpenDesktopVR/StreamSoundBoost.hpp>
 #include <OpenDesktopVR/StringUtil.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <mutex>
+#include <numbers>
 #include <thread>
 #include <vector>
 
@@ -297,6 +302,64 @@ int main() {
     Check(read && behind > 50 && behind < 500,
       std::format("the media clock follows the new run, about a buffer behind it ({:.0f} ms)", behind));
     player.Close();
+  });
+
+  Scenario("A volume over 100% makes a quiet stream louder, and a loud one never goes past full scale (ADR-056, SM-20)", [] {
+    // A 440 Hz tone in both channels, frame by frame, through a boost;
+    // `worst` is the largest difference from `expected` (the tone times it),
+    // and `peak` the loudest sample out
+    struct Result {
+      float mWorst {0};
+      float mPeak {0};
+    };
+    uint32_t at = 0;
+    const auto play = [&](SoundBoost& boost, float amplitude, float volume, float expected, double seconds) {
+      Result result;
+      const auto frames = static_cast<uint32_t>(seconds * SampleRate);
+      for (uint32_t i = 0; i < frames; ++i, ++at) {
+        const auto sample = static_cast<float>(amplitude * std::sin(2.0 * std::numbers::pi * 440.0 * at / SampleRate));
+        float frame[Channels] {sample, -sample};
+        boost.Frame(frame, Channels, volume);
+        result.mWorst = std::max(result.mWorst, std::abs(frame[0] - sample * expected));
+        result.mPeak = std::max({result.mPeak, std::abs(frame[0]), std::abs(frame[1])});
+      }
+      return result;
+    };
+
+    SoundBoost plain {SampleRate};
+    auto result = play(plain, 32767.0f / 32768.0f, 1.0f, 1.0f, 1.0);
+    Check(result.mWorst == 0 && plain.Limit() == 1.0f, "at 100%, even a sound at full scale is left exactly as it came");
+    result = play(plain, 0.9f, 0.5f, 0.5f, 0.5);
+    Check(result.mWorst == 0 && plain.Limit() == 1.0f, "at 50%, only scaled");
+
+    SoundBoost boost {SampleRate};
+    result = play(boost, 0.3f, 2.0f, 2.0f, 1.0);
+    Check(result.mWorst < 1e-6f && boost.Limit() == 1.0f,
+      std::format("at 200%, a quiet sound is twice as loud, nothing else (peak {:.3f})", result.mPeak));
+
+    result = play(boost, 0.9f, 2.0f, 2.0f, 1.0);
+    Check(result.mPeak <= SoundBoost::Ceiling + 1e-6f,
+      std::format("at 200%, a loud sound never goes past full scale ({:.4f})", result.mPeak));
+    Check(result.mPeak > 0.9f, "and it's still louder than it came");
+    const float steady = SoundBoost::Ceiling / 1.8f;
+    Check(std::abs(boost.Limit() - steady) < 0.01f,
+      std::format("turned down steadily, not pumping with each wave ({:.3f}, {:.3f} needed)", boost.Limit(), steady));
+    result = play(boost, 0.9f, 2.0f, 2.0f * steady, 0.5);
+    Check(result.mWorst < 0.01f, std::format("a steady loud sound is scaled evenly, not reshaped ({:.4f})", result.mWorst));
+
+    play(boost, 0.3f, 2.0f, 2.0f, 0.5);
+    Check(boost.Limit() > 0.95f, std::format("half a second after the loud part, nearly back up ({:.3f})", boost.Limit()));
+    play(boost, 0.3f, 2.0f, 2.0f, 2.0);
+    result = play(boost, 0.3f, 2.0f, 2.0f, 0.5);
+    Check(boost.Limit() == 1.0f && result.mWorst < 1e-6f, "and after a while, twice as loud again, exactly");
+
+    SoundBoost odd {SampleRate};
+    result = play(odd, 0.1f, 5.0f, 2.0f, 0.1);
+    Check(result.mWorst < 1e-6f, "a volume over 200%: 200%");
+    result = play(odd, 0.1f, std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.1);
+    Check(result.mWorst == 0, "a volume that isn't a number: 100%");
+    result = play(odd, 0.1f, -1.0f, 0.0f, 0.1);
+    Check(result.mPeak == 0, "under 0: silence");
   });
 
   Scenario("Sound capture keeps its timeline running through silence (SM-3)", [] {

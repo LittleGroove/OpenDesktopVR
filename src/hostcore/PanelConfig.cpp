@@ -92,7 +92,7 @@ StreamConfig StreamFromJson(const Json& json) {
     const double value = JsonUtil::GetOr<double>(from, key, fallback);
     return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
   };
-  stream.mVolume = static_cast<float>(number(json, "volume", 1.0, 0.0, 1.0));
+  stream.mVolume = static_cast<float>(number(json, "volume", 1.0, 0.0, 2.0));// up to 200% (ADR-056)
   stream.mMuted = JsonUtil::GetOr<bool>(json, "muted", false);
   stream.mMuteWhileHidden = JsonUtil::GetOr<bool>(json, "muteWhileHidden", false);
   const auto tuning = JsonUtil::GetOr<Json>(json, "tuning", Json::object());

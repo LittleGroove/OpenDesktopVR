@@ -22,7 +22,12 @@
 //   NewRun drops the old timeline and buffers up afresh (SM-17). Without
 //   it, every new sample was "already played" and the sound never came
 //   back after a reconnect (found 2026-12-25).
+// - The volume goes up to 200% (ADR-056): above 100%, a limiter keeps the
+//   louder sound under full scale (SoundBoost).
 #pragma once
+
+#include <OpenDesktopVR/StreamProtocol.hpp>
+#include <OpenDesktopVR/StreamSoundBoost.hpp>
 
 #include <Windows.h>
 
@@ -64,7 +69,8 @@ class AudioPlayer {
   // reason) if no output could be opened.
   bool Open(bool silent, const PlayerSettings& settings, std::wstring& detail);
   void SetSettings(const PlayerSettings& settings);
-  // 0 to 1; muted plays silence but keeps the clock running
+  // 0 to 2 (SoundBoost::MaxVolume; above 1 boosts it); muted plays silence
+  // but keeps the clock running
   void SetVolume(float volume, bool muted) noexcept;
 
   // From the network thread. False if it was dropped: already played past.
@@ -140,6 +146,7 @@ class AudioPlayer {
   std::atomic<bool> mReopen {false};
   std::atomic<float> mGain {1.0f};
   std::atomic<bool> mMuted {false};
+  SoundBoost mBoost {SampleRate};// the sound thread's (Fill)
 
   std::mutex mMutex;
   std::deque<Packet> mPackets;

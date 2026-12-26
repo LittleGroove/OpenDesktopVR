@@ -410,11 +410,16 @@ void SettingsWindow::StreamAddressSection(PanelDefinition& panel, bool& changed)
 void SettingsWindow::StreamSoundSection(PanelDefinition& panel, bool& changed) {
   auto& stream = panel.mStream;
   ImGui::SeparatorText("Sound");
+  // Up to 200% (ADR-056): a stream that's quiet at its source can be made
+  // louder than it arrives
   float volume = stream.mVolume * 100.0f;
-  if (ImGui::SliderFloat("Volume", &volume, 0.0f, 100.0f, "%.0f%%", Clamp)) {
-    stream.mVolume = volume / 100.0f;
+  if (ImGui::SliderFloat("Volume", &volume, 0.0f, 200.0f, "%.0f%%", Clamp)) {
+    stream.mVolume = std::round(volume) / 100.0f;
     changed = true;
   }
+  Help("Over 100% makes the stream louder than it arrives, up to twice as loud, for a stream that's quiet however "
+       "loud the other computer plays it. Its loudest moments are turned down a little rather than distorted. "
+       "Ctrl+click the slider to type a value.");
   changed |= ImGui::Checkbox("Mute", &stream.mMuted);
   int hidden = stream.mMuteWhileHidden ? 1 : 0;
   const char* choices[] {"Keeps playing", "Mutes"};

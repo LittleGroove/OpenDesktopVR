@@ -43,7 +43,7 @@ struct StreamConfig {
   std::wstring mReceiverPanelName;
 
   // Receiving side, the Sound section (decided 2026-12-21)
-  float mVolume {1.0f};
+  float mVolume {1.0f};// 0 to 2: above 1 boosts a quiet stream (ADR-056)
   bool mMuted {false};
   bool mMuteWhileHidden {false};// false: keeps playing while the panel is hidden
 

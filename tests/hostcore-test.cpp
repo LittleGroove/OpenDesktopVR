@@ -309,7 +309,7 @@ int main() {
     panel.mStream.mLink = std::string(32, 'a');
     panel.mStream.mPeerKey = std::string(64, 'b');
     panel.mStream.mPeerName = L"Desk PC";
-    panel.mStream.mVolume = 0.5f;
+    panel.mStream.mVolume = 1.5f;// boosted (ADR-056)
     panel.mStream.mMuteWhileHidden = true;
     panel.mStream.mBufferMs = 450;
     panel.mStream.mSoundDelayMs = -120;
@@ -340,8 +340,11 @@ int main() {
     back = PanelConfig::FromJson(json);
     Check(back && back->mStream.mRole == StreamRole::Unset, "an unknown role: not set up");
     Check(back && back->mStream.mLink.empty() && back->mStream.mPeerKey.empty(), "a link or key that isn't hex of its size: none");
-    Check(back && back->mStream.mVolume == 1.0f && back->mStream.mBufferMs == 50 && back->mStream.mMeanMbps == 60,
-      "numbers brought into range");
+    Check(back && back->mStream.mVolume == 2.0f && back->mStream.mBufferMs == 50 && back->mStream.mMeanMbps == 60,
+      "numbers brought into range (the volume to 200%, ADR-056)");
+    json["stream"]["volume"] = -1;
+    back = PanelConfig::FromJson(json);
+    Check(back && back->mStream.mVolume == 0.0f, "a volume under 0: 0");
     Check(back && back->mStream.mSoundDelayMs == 0, "a number that isn't one: its default");
     json.erase("stream");
     back = PanelConfig::FromJson(json);

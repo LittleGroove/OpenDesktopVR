@@ -305,7 +305,7 @@ void AudioPlayer::SetSettings(const PlayerSettings& settings) {
 }
 
 void AudioPlayer::SetVolume(float volume, bool muted) noexcept {
-  mGain = std::clamp(volume, 0.0f, 1.0f);
+  mGain = std::isfinite(volume) ? std::clamp(volume, 0.0f, SoundBoost::MaxVolume) : 1.0f;
   mMuted = muted;
 }
 
@@ -383,13 +383,20 @@ void AudioPlayer::Fill(uint32_t frames) {
   const bool restarting = mRestartPending;// the old run's device: silence until it's flushed
   auto write = [&](const int16_t* source, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) {
+      float frame[Channels] {};// full scale is 1
+      if (source) {
+        for (uint32_t c = 0; c < Channels; ++c) {
+          frame[c] = source[i * Channels + c] / 32768.0f;
+        }
+      }
+      mBoost.Frame(frame, Channels, gain);// the volume, and the limiter above 100% (ADR-056)
       for (uint32_t c = 0; c < mDeviceChannels; ++c) {
-        const float value = source ? source[i * Channels + std::min<uint32_t>(c, Channels - 1)] * gain : 0.0f;
+        const float value = frame[std::min<uint32_t>(c, Channels - 1)];
         if (mFloat) {
-          reinterpret_cast<float*>(data)[(done + i) * mDeviceChannels + c] = value / 32768.0f;
+          reinterpret_cast<float*>(data)[(done + i) * mDeviceChannels + c] = value;
         } else {
           reinterpret_cast<int16_t*>(data)[(done + i) * mDeviceChannels + c] =
-            static_cast<int16_t>(std::clamp(value, -32768.0f, 32767.0f));
+            static_cast<int16_t>(std::clamp(value * 32768.0f, -32768.0f, 32767.0f));
         }
       }
     }
